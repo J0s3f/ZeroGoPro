@@ -1,0 +1,17 @@
+Package: zerogopro
+Version: 0.1.0
+Section: utils
+Priority: optional
+Architecture: arm64
+Installed-Size: 0
+Maintainer: Josef H.B. Schneider <git@netpage.dk>
+Homepage: https://github.com/J0s3f/ZeroGoPro
+Depends: libc6 (>= 2.34), network-manager, bluez
+Recommends: ffmpeg
+Description: Keyboard-driven GoPro remote for the Cardputer Zero
+ Start and stop recording, take photos, switch modes, watch a live
+ preview, load presets and download media from the 320x170 screen and
+ keyboard of the Cardputer Zero, over Bluetooth LE, USB-C or Wi-Fi.
+ .
+ GoPro and HERO are trademarks of GoPro, Inc. This project is not
+ affiliated with or endorsed by GoPro, Inc.

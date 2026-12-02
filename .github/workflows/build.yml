@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright © 2026 Josef H.B. Schneider <git@netpage.dk>
+name: Build
+
+# Host tests on every push and PR. The arm64 .deb is built natively on an
+# aarch64 runner inside a Debian 13 container (the Cardputer Zero runs
+# Debian 13 on aarch64), so the binary links against the same glibc as the
+# device. Pushing a tag like v0.1.0 also publishes the .deb as a GitHub
+# Release asset, which is the file submitted to the CardputerZero Application
+# Store. The tag must match the version in Cargo.toml.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: rust:1-trixie
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install rustfmt
+        run: rustup component add rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+      - name: Format
+        run: cargo fmt --check
+      - name: Host tests
+        run: cargo test --all-targets --locked
+
+  package:
+    needs: test
+    runs-on: ubuntu-24.04-arm
+    container: rust:1-trixie
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          for f in app-builder.json packaging/control; do
+            grep -q "$version" "$f" || { echo "::error::$f does not mention version $version"; exit 1; }
+          done
+          if [ "${GITHUB_REF_TYPE}" = tag ] && [ "${GITHUB_REF_NAME}" != "v$version" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version $version"
+            exit 1
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-release
+      - name: Build (native arm64, Debian 13)
+        run: cargo build --release --locked --bin zerogopro
+
+      # Record the glibc version the binary really needs as the package's
+      # libc6 dependency, and fail if it is newer than Debian 13 (2.41).
+      - name: Check glibc floor
+        run: |
+          bin=target/release/zerogopro
+          file "$bin"
+          need="$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1)"
+          echo "highest glibc symbol: $need"
+          [ -n "$need" ] || { echo "::error::no glibc symbols found; wrong binary?"; exit 1; }
+          ver="${need#GLIBC_}"
+          [ "$(printf '%s\n' "$ver" 2.41 | sort -V | tail -n1)" = 2.41 ] || { echo "::error::binary needs glibc $ver, Debian 13 has 2.41"; exit 1; }
+          echo "LIBC_MIN=$ver" >> "$GITHUB_ENV"
+
+      - name: Package .deb
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BIN: target/release/zerogopro
+        run: sh scripts/package-deb.sh
+      - name: Inspect package
+        run: |
+          dpkg-deb -f dist/*.deb Package Version Architecture Maintainer Depends Recommends
+          dpkg-deb -c dist/*.deb | grep -E "usr/bin/zerogopro|zerogopro.desktop|zerogopro.png"
+          (cd dist && sha256sum *.deb | tee SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zerogopro-deb
+          path: |
+            dist/*.deb
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and attach the .deb
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zerogopro-deb
+          path: dist
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "ZeroGoPro ${GITHUB_REF_NAME#v}" \
+            --generate-notes \
+            --notes "arm64 package for the M5Stack Cardputer Zero: \`sudo apt install ./zerogopro_${GITHUB_REF_NAME#v}_arm64.deb\`.
+
+          GoPro, HERO and the GoPro logo are trademarks or registered trademarks of GoPro, Inc. All rights to the GoPro name and marks belong to GoPro, Inc. ZeroGoPro is an independent community project, not affiliated with or endorsed by GoPro, Inc."

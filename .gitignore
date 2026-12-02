@@ -1,0 +1,7 @@
+/target
+/dist
+/.cache
+/.tmp
+*.png
+!assets/images/*.png
+!store/screenshots/*.png
