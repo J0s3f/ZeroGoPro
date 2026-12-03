@@ -58,11 +58,29 @@ UI thread ── Cmd ──▶ camera worker ── Event ──▶ UI thread
 | Locate | `GET /gp/gpControl/command/system/locate?p=1` |
 | Media list | `GET /gopro/media/list` |
 | Download | `GET /videos/DCIM/<dir>/<name>` |
+| Preview (default) | `GET /gopro/webcam/start?res=7&fov=4&port=8554`, then `webcam/stop` + `webcam/exit` |
+| Preview (fallback) | `GET /gopro/camera/stream/start?port=8554`, then `stream/stop` |
 
 State parsing uses the IDs the API publishes: 70 battery %, 10 encoding, 13
 encoding seconds, 33 storage, 34/35 remaining photos/video, 54/117 SD free and
 capacity, 56 Wi-Fi bars, 96/97 active group and preset, 122 camera name; settings
 2/3 resolution and frame rate. Values may be numbers or strings.
+
+### Live preview
+
+A HERO13's plain preview stream is 1080p HEVC, which the Cardputer's CPU can
+only decode at 6-7 fps (about 120 % of a core). The `bcm2835-codec` hardware
+decoder (`/dev/video10`) does H.264 only, so the preview uses the camera's
+webcam mode instead: 720p H.264 in MPEG-TS over UDP (a HERO13 offers 720p and
+1080p, not 480p), decoded by ffmpeg's `h264_v4l2m2m`. Measured on the device:
+15+ fps at about 55 % of one core, against 6-7 fps at 118 %.
+
+The decoder is not the cost any more, the scaler is, so only every second frame
+is scaled (`framestep=2`), on one filter thread with `fast_bilinear`, and
+nothing is buffered (`nobuffer`, `low_delay`, small probe). If the hardware
+decoder yields no frame, or the camera has no webcam mode, the preview falls
+back to software decode of the plain stream. `ZEROGOPRO_DECODER=hw|sw` forces
+a choice. A cable-connected camera needs `wired_usb?p=1` first.
 
 Mode semantics follow the camera: the shutter endpoint is start/stop for video
 and start for a photo. The primary action label comes from the active preset

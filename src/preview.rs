@@ -21,7 +21,19 @@ pub const HEIGHT: usize = 170;
 pub const FRAME_BYTES: usize = WIDTH * HEIGHT * 2;
 pub const PORT: u16 = 8554;
 
+/// How the camera sends video; decides the decoder and how to stop it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// Webcam mode: 720p H.264, decodable by the Pi's hardware decoder.
+    Webcam,
+    /// The plain preview stream: HEVC 1080p on a HERO13, so software decode.
+    Stream,
+}
+
+const WEBCAM_RES_720P: u8 = 7;
+
 pub struct PreviewSession {
+    source: Source,
     child: Child,
     frames: Receiver<Vec<u8>>,
     first: Option<Vec<u8>>,
@@ -37,66 +49,46 @@ impl PreviewSession {
             eprintln!("preview: start {camera_url}");
         }
         let client = GoProClient::new(camera_url).map_err(|e| e.to_string())?;
-        client
-            .start_preview(PORT)
-            .map_err(|e| format!("camera refused preview: {e} (stop recording / connect Wi-Fi)"))?;
+        let source = start_camera_stream(&client, camera_url)?;
         if debug {
-            eprintln!("preview: HTTP stream started");
+            eprintln!("preview: camera stream started ({source:?})");
         }
-        match Self::start_decoder(PORT) {
+        let hardware = source == Source::Webcam && hardware_decoder_available();
+        let decoder = Self::start_decoder(PORT, hardware).or_else(|error| {
+            if !hardware {
+                return Err(error);
+            }
+            if debug {
+                eprintln!("preview: hardware decoder failed ({error}); trying software");
+            }
+            Self::start_decoder(PORT, false)
+        });
+        match decoder {
             Ok(mut session) => {
                 if debug {
                     eprintln!("preview: decoder ready");
                 }
+                session.source = source;
                 session.client = Some(client);
                 Ok(session)
             }
             Err(error) => {
-                let _ = client.stop_preview();
+                stop_camera_stream(&client, source);
                 Err(error)
             }
         }
     }
 
-    /// Start only the UDP decoder. Used by the hardware test and for local
-    /// pipeline checks; `start` adds the camera HTTP request.
-    pub fn start_decoder(port: u16) -> Result<Self, String> {
+    /// Start only the UDP decoder; `start` adds the camera HTTP requests.
+    /// `hardware` decodes H.264 on the SoC's V4L2 decoder (`h264_v4l2m2m`).
+    pub fn start_decoder(port: u16, hardware: bool) -> Result<Self, String> {
         let debug = std::env::var_os("ZEROGOPRO_DEBUG_PREVIEW").is_some();
         if debug {
-            eprintln!("preview: spawning decoder on {port}");
+            eprintln!("preview: spawning decoder on {port} (hardware={hardware})");
         }
         let mut command = Command::new("ffmpeg");
         command
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                if debug { "info" } else { "error" },
-                "-nostdin",
-                "-fflags",
-                "nobuffer",
-                "-flags",
-                "low_delay",
-                "-analyzeduration",
-                "0",
-                "-probesize",
-                "500000",
-                "-f",
-                "mpegts",
-                "-i",
-                &format!("udp://@:{port}?overrun_nonfatal=1&fifo_size=500000"),
-                "-an",
-                "-sn",
-                "-dn",
-                "-vf",
-                "scale=320:170:force_original_aspect_ratio=decrease,pad=320:170:(ow-iw)/2:(oh-ih)/2:color=black",
-                "-pix_fmt",
-                "rgb565le",
-                "-r",
-                "15",
-                "-f",
-                "rawvideo",
-                "pipe:1",
-            ])
+            .args(decoder_args(port, hardware, debug))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(if debug {
@@ -156,6 +148,7 @@ impl PreviewSession {
             return Err("no preview frames; check Wi-Fi/USB and stop recording".into());
         }
         Ok(Self {
+            source: Source::Stream,
             child,
             frames: rx,
             first,
@@ -180,12 +173,120 @@ impl PreviewSession {
         let _ = self.child.kill();
         let _ = self.child.wait();
         if let Some(client) = &self.client {
-            let _ = client.stop_preview();
+            stop_camera_stream(client, self.source);
         }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
     }
+}
+
+/// Ask the camera for video. Webcam mode first (H.264, hardware decodable);
+/// cameras without it fall back to the plain preview stream.
+fn start_camera_stream(client: &GoProClient, camera_url: &str) -> Result<Source, String> {
+    // A cable-connected camera (172.2x.x.51) needs wired control switched on.
+    if camera_url.contains("//172.2") {
+        let _ = client.enable_wired_usb();
+    }
+    let _ = client.webcam_stop();
+    let mut webcam_error = String::new();
+    for attempt in 0..2 {
+        match client.webcam_start(WEBCAM_RES_720P, PORT) {
+            Ok(()) => return Ok(Source::Webcam),
+            Err(error) => {
+                let unsupported = error.0.contains("HTTP 404") || error.0.contains("HTTP 501");
+                webcam_error = error.to_string();
+                if unsupported || attempt == 1 {
+                    break;
+                }
+                // The webcam state machine can still be settling after a stop.
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+    }
+    client
+        .start_preview(PORT)
+        .map(|()| Source::Stream)
+        .map_err(|e| {
+            format!("camera refused preview: {e} (webcam: {webcam_error}; stop recording / connect Wi-Fi)")
+        })
+}
+
+fn stop_camera_stream(client: &GoProClient, source: Source) {
+    match source {
+        Source::Webcam => {
+            let _ = client.webcam_stop();
+            let _ = client.webcam_exit();
+        }
+        Source::Stream => {
+            let _ = client.stop_preview();
+        }
+    }
+}
+
+/// `ZEROGOPRO_DECODER=hw|sw` overrides; otherwise use the hardware decoder
+/// when the SoC's V4L2 codec node is usable.
+fn hardware_decoder_available() -> bool {
+    match std::env::var("ZEROGOPRO_DECODER").as_deref() {
+        Ok("sw") => return false,
+        Ok("hw") => return true,
+        _ => {}
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/video10")
+        .is_ok()
+}
+
+/// ffmpeg arguments: UDP MPEG-TS in, 320x170 RGB565 frames out. Only every
+/// second frame is scaled (the scaler, not the decoder, is the expensive part
+/// on this CPU), on one filter thread, and nothing is buffered for smoothing.
+fn decoder_args(port: u16, hardware: bool, debug: bool) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-hide_banner",
+        "-loglevel",
+        if debug { "info" } else { "error" },
+        "-nostdin",
+        "-fflags",
+        "nobuffer+discardcorrupt",
+        "-flags",
+        "low_delay",
+        "-analyzeduration",
+        "0",
+        "-probesize",
+        "131072",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if hardware {
+        args.extend(["-c:v", "h264_v4l2m2m"].map(String::from));
+    }
+    args.extend(
+        [
+            "-f",
+            "mpegts",
+            "-i",
+            &format!("udp://@:{port}?overrun_nonfatal=1&fifo_size=1000000"),
+            "-an",
+            "-sn",
+            "-dn",
+            "-filter_threads",
+            "1",
+            "-vf",
+            "framestep=2,scale=320:170:flags=fast_bilinear:force_original_aspect_ratio=decrease,pad=320:170:(ow-iw)/2:(oh-ih)/2:color=black",
+            "-pix_fmt",
+            "rgb565le",
+            "-fps_mode",
+            "passthrough",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]
+        .map(String::from),
+    );
+    args
 }
 
 impl Drop for PreviewSession {
@@ -197,6 +298,17 @@ impl Drop for PreviewSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_decoder_is_selected_before_the_input() {
+        let hardware = decoder_args(8554, true, false);
+        let decoder = hardware.iter().position(|a| a == "h264_v4l2m2m").unwrap();
+        let input = hardware.iter().position(|a| a == "-i").unwrap();
+        assert!(decoder < input, "the decoder must be chosen before -i");
+        assert!(!decoder_args(8554, false, false)
+            .iter()
+            .any(|a| a == "h264_v4l2m2m"));
+    }
 
     #[test]
     fn frame_size_matches_panel() {

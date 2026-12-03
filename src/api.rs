@@ -114,6 +114,25 @@ impl GoProClient {
         self.command("/gopro/camera/stream/stop")
     }
 
+    /// Start the camera's webcam stream: H.264 in MPEG-TS over UDP. Unlike the
+    /// preview stream (1080p HEVC on a HERO13) the Pi's hardware decoder can
+    /// decode it. `res` is 4 (480p), 7 (720p) or 12 (1080p); a HERO13 offers
+    /// 720p and 1080p only.
+    pub fn webcam_start(&self, res: u8, port: u16) -> Result<(), HttpError> {
+        // Linear field of view first; a camera that rejects it uses its own.
+        self.command(&format!("/gopro/webcam/start?res={res}&fov=4&port={port}"))
+            .or_else(|_| self.command(&format!("/gopro/webcam/start?res={res}&port={port}")))
+    }
+
+    pub fn webcam_stop(&self) -> Result<(), HttpError> {
+        self.command("/gopro/webcam/stop")
+    }
+
+    /// Leave webcam mode so the camera returns to normal operation.
+    pub fn webcam_exit(&self) -> Result<(), HttpError> {
+        self.command("/gopro/webcam/exit")
+    }
+
     pub fn keep_alive(&self) -> Result<(), HttpError> {
         self.command("/gopro/camera/keep_alive")
     }
@@ -280,6 +299,23 @@ mod tests {
         assert!(requests[4].contains("/gopro/camera/presets/load?id=131072"));
         assert!(requests[5].contains("/gopro/camera/presets/set_group?id=1001"));
         assert!(requests[6].contains("/gp/gpControl/command/system/locate?p=1"));
+    }
+
+    #[test]
+    fn webcam_commands_use_documented_paths() {
+        let (base, requests) = mock(vec![
+            (r#"{"status":2,"error":0}"#, ""),
+            (r#"{"status":0,"error":0}"#, ""),
+            (r#"{"status":0,"error":0}"#, ""),
+        ]);
+        let client = GoProClient::new(&base).unwrap();
+        client.webcam_start(7, 8554).unwrap();
+        client.webcam_stop().unwrap();
+        client.webcam_exit().unwrap();
+        let requests = requests.lock().unwrap();
+        assert!(requests[0].starts_with("GET /gopro/webcam/start?res=7&fov=4&port=8554 "));
+        assert!(requests[1].starts_with("GET /gopro/webcam/stop "));
+        assert!(requests[2].starts_with("GET /gopro/webcam/exit "));
     }
 
     #[test]

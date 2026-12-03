@@ -2,7 +2,7 @@
   "app_name": "ZeroGoPro",
   "package_name": "zerogopro",
   "bin_name": "zerogopro",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Keyboard-driven remote control for GoPro cameras over Bluetooth, USB and Wi-Fi",
   "store": {
     "summary": "GoPro remote: record, photo, live preview, presets and media over BLE/USB/Wi-Fi",

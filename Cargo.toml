@@ -1,13 +1,12 @@
 [package]
 name = "zerogopro"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.80"
 description = "Keyboard-driven GoPro remote for the M5Stack Cardputer Zero"
 license = "AGPL-3.0-or-later"
 authors = ["Josef H.B. Schneider <git@netpage.dk>"]
 repository = "https://github.com/J0s3f/ZeroGoPro"
-homepage = "https://github.com/J0s3f/ZeroGoPro"
 default-run = "zerogopro"
 
 [dependencies]

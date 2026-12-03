@@ -5,8 +5,5 @@ Comment=Remote control for GoPro cameras
 Exec=/usr/bin/zerogopro
 Icon=share/images/zerogopro.png
 Terminal=false
-# APPLaunch key: pause the launcher UI (clock/battery/Wi-Fi bar redraws) while
-# this app owns the framebuffer; without it the status bar flickers over us.
-Sysplause=true
 Categories=Utility;
 StartupNotify=false

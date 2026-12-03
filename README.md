@@ -90,7 +90,7 @@ Download the arm64 `.deb` from the
 it, see below) and install it on the Cardputer Zero:
 
 ```sh
-sudo apt install ./zerogopro_0.1.0_arm64.deb
+sudo apt install ./zerogopro_0.1.1_arm64.deb
 ```
 
 `apt` pulls in `network-manager` and `bluez` and, as a recommendation,
@@ -211,7 +211,7 @@ On Windows, use the WSL container that has `dpkg-deb`:
 wslc run --rm -v "$PWD":/src -w /src debian:trixie-slim sh scripts/package-deb.sh
 ```
 
-The result is `dist/zerogopro_0.1.0_arm64.deb`.
+The result is `dist/zerogopro_0.1.1_arm64.deb`.
 
 After changing dependencies, regenerate the bundled third-party notices with
 `python3 scripts/gen-third-party.py` (needs `cargo`).
@@ -239,9 +239,11 @@ Manual/device verification used in this repository:
 
 ## Limits
 
-* The preview is decoded by the system `ffmpeg`, so it needs `ffmpeg` and a
-  USB or Wi-Fi link; it cannot run over BLE alone and the camera must not be
-  recording.
+* The preview needs `ffmpeg` and a USB or Wi-Fi link; it cannot run over BLE
+  alone and the camera must not be recording. It uses the camera's webcam mode
+  (720p H.264) decoded by the SoC's hardware decoder, about 15 fps. Cameras
+  without webcam mode fall back to the plain preview stream and software
+  decoding, which is slower. `ZEROGOPRO_DECODER=sw` forces software decoding.
 * In the Advanced interface `G` only changes which preset group is shown;
   load a preset to change the camera mode, or use `1`/`2`/`3` in Basic.
 * `ZEROGOPRO_TRACE=1` prints a timestamped log of keys, commands and camera
