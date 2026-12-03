@@ -275,7 +275,7 @@ mod linux {
         }
 
         if !skip_preview {
-            let mut preview = PreviewSession::start(url)?;
+            let mut preview = PreviewSession::start(url, zerogopro::config::PreviewSource::Webcam)?;
             let deadline = Instant::now() + Duration::from_secs(12);
             let mut frames = 0;
             while Instant::now() < deadline {

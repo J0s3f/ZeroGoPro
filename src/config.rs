@@ -44,6 +44,41 @@ impl UiMode {
     }
 }
 
+/// Which stream the live preview asks the camera for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewSource {
+    /// The camera's webcam mode: 720p H.264, decodable by the Pi's hardware
+    /// decoder. The default.
+    Webcam,
+    /// The camera's normal preview stream: 1080p HEVC on a HERO13, which can
+    /// only be decoded in software.
+    Stream,
+}
+
+impl PreviewSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PreviewSource::Webcam => "webcam",
+            PreviewSource::Stream => "stream",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "webcam" | "h264" => Some(PreviewSource::Webcam),
+            "stream" | "normal" | "preview" => Some(PreviewSource::Stream),
+            _ => None,
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            PreviewSource::Webcam => PreviewSource::Stream,
+            PreviewSource::Stream => PreviewSource::Webcam,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub camera_url: String,
@@ -54,6 +89,7 @@ pub struct Config {
     pub ble_address: Option<String>,
     pub ble_name: Option<String>,
     pub auto_wifi: bool,
+    pub preview_source: PreviewSource,
     pub poll_ms: u64,
     pub keep_alive: bool,
     pub restore_wifi_on_exit: bool,
@@ -70,6 +106,7 @@ impl Default for Config {
             ble_address: None,
             ble_name: None,
             auto_wifi: true,
+            preview_source: PreviewSource::Webcam,
             poll_ms: DEFAULT_POLL_MS,
             keep_alive: true,
             restore_wifi_on_exit: true,
@@ -129,6 +166,11 @@ impl Config {
                 "ble_address" => config.ble_address = non_empty(value),
                 "ble_name" => config.ble_name = non_empty(value),
                 "auto_wifi" => config.auto_wifi = parse_bool(value).unwrap_or(true),
+                "preview_source" => {
+                    if let Some(source) = PreviewSource::parse(value) {
+                        config.preview_source = source;
+                    }
+                }
                 "poll_ms" => {
                     if let Ok(ms) = value.parse::<u64>() {
                         config.poll_ms = ms.clamp(250, 10_000);
@@ -187,6 +229,10 @@ impl Config {
             out.push_str(&format!("ble_name={}\n", quote_if_needed(name)));
         }
         out.push_str(&format!("auto_wifi={}\n", self.auto_wifi));
+        out.push_str(&format!(
+            "preview_source={}\n",
+            self.preview_source.as_str()
+        ));
         out
     }
 
@@ -313,8 +359,22 @@ mod tests {
         config.previous_ssid = Some("HomeNet".into());
         config.remember_ble("AA:BB:CC:DD:EE:FF", "GoPro 1234");
         config.auto_wifi = false;
+        config.preview_source = PreviewSource::Stream;
         let parsed = Config::parse(&config.to_ini());
         assert_eq!(parsed, config);
+    }
+
+    #[test]
+    fn preview_source_defaults_to_webcam_and_ignores_junk() {
+        assert_eq!(Config::default().preview_source, PreviewSource::Webcam);
+        assert_eq!(
+            Config::parse("preview_source=normal").preview_source,
+            PreviewSource::Stream
+        );
+        assert_eq!(
+            Config::parse("preview_source=banana").preview_source,
+            PreviewSource::Webcam
+        );
     }
 
     #[test]

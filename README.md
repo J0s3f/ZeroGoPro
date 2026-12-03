@@ -81,7 +81,8 @@ accepted as arrows for one-handed use.
   pairing mode). Without BLE, enable the camera's Wi-Fi AP by hand (camera menu
   or GoPro Quik) or connect it by USB.
 * USB-C power is recommended while the Wi-Fi radio is active.
-* `ffmpeg` is needed for the live preview.
+* `ffmpeg` is only needed as a fallback for the live preview (and for the normal
+  stream on a HERO13).
 
 ## Install
 
@@ -90,11 +91,11 @@ Download the arm64 `.deb` from the
 it, see below) and install it on the Cardputer Zero:
 
 ```sh
-sudo apt install ./zerogopro_0.1.1_arm64.deb
+sudo apt install ./zerogopro_0.1.2_arm64.deb
 ```
 
 `apt` pulls in `network-manager` and `bluez` and, as a recommendation,
-`ffmpeg` for the preview.
+`ffmpeg` as a fallback for the preview.
 
 The package installs:
 
@@ -211,7 +212,7 @@ On Windows, use the WSL container that has `dpkg-deb`:
 wslc run --rm -v "$PWD":/src -w /src debian:trixie-slim sh scripts/package-deb.sh
 ```
 
-The result is `dist/zerogopro_0.1.1_arm64.deb`.
+The result is `dist/zerogopro_0.1.2_arm64.deb`.
 
 After changing dependencies, regenerate the bundled third-party notices with
 `python3 scripts/gen-third-party.py` (needs `cargo`).
@@ -239,11 +240,14 @@ Manual/device verification used in this repository:
 
 ## Limits
 
-* The preview needs `ffmpeg` and a USB or Wi-Fi link; it cannot run over BLE
-  alone and the camera must not be recording. It uses the camera's webcam mode
-  (720p H.264) decoded by the SoC's hardware decoder, about 15 fps. Cameras
-  without webcam mode fall back to the plain preview stream and software
-  decoding, which is slower. `ZEROGOPRO_DECODER=sw` forces software decoding.
+* The preview needs a USB or Wi-Fi link (not BLE alone) and the camera must not
+  be recording. By default it uses the camera's webcam mode (720p H.264), which
+  the SoC decodes and scales in hardware: about 19 fps for 12 % of one core. In
+  **Setup -> PREVIEW** you can switch to the camera's normal preview stream; a
+  HERO13 sends 1080p HEVC there, which can only be decoded in software by
+  `ffmpeg` (about 6-7 fps, a full core). Without the hardware nodes the preview
+  falls back to `ffmpeg`. `ZEROGOPRO_DECODER=sw` forces software decoding and
+  `ffmpeg-hw` skips the native pipeline.
 * In the Advanced interface `G` only changes which preset group is shown;
   load a preset to change the camera mode, or use `1`/`2`/`3` in Basic.
 * `ZEROGOPRO_TRACE=1` prints a timestamped log of keys, commands and camera

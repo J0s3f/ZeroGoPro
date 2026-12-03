@@ -68,19 +68,52 @@ capacity, 56 Wi-Fi bars, 96/97 active group and preset, 122 camera name; setting
 
 ### Live preview
 
-A HERO13's plain preview stream is 1080p HEVC, which the Cardputer's CPU can
-only decode at 6-7 fps (about 120 % of a core). The `bcm2835-codec` hardware
-decoder (`/dev/video10`) does H.264 only, so the preview uses the camera's
-webcam mode instead: 720p H.264 in MPEG-TS over UDP (a HERO13 offers 720p and
-1080p, not 480p), decoded by ffmpeg's `h264_v4l2m2m`. Measured on the device:
-15+ fps at about 55 % of one core, against 6-7 fps at 118 %.
+Two sources, chosen in **Setup -> PREVIEW** (`preview_source=webcam|stream`,
+webcam is the default):
 
-The decoder is not the cost any more, the scaler is, so only every second frame
-is scaled (`framestep=2`), on one filter thread with `fast_bilinear`, and
-nothing is buffered (`nobuffer`, `low_delay`, small probe). If the hardware
-decoder yields no frame, or the camera has no webcam mode, the preview falls
-back to software decode of the plain stream. `ZEROGOPRO_DECODER=hw|sw` forces
-a choice. A cable-connected camera needs `wired_usb?p=1` first.
+* **Webcam** (`/gopro/webcam/start?res=7&fov=4`): 720p H.264 in MPEG-TS over
+  UDP (a HERO13 offers 720p and 1080p, not 480p). A cable-connected camera needs
+  `wired_usb?p=1` first. Ends with `webcam/stop` + `webcam/exit`.
+* **Normal stream** (`/gopro/camera/stream/start`): what older cameras offer,
+  and on a HERO13 1080p HEVC.
+
+The Pi's `bcm2835-codec` hardware decodes H.264 only, never HEVC. Decoding the
+HERO13's 1080p HEVC in software gave 6-7 fps at about 120 % of a core, which is
+why webcam mode is the default.
+
+**Pipeline (`src/v4l2.rs`, `src/ts.rs`).** For H.264 nothing is decoded or scaled
+by the CPU:
+
+```text
+UDP/TS -> TsDemux -> decoder /dev/video10 --dma-buf--> ISP /dev/video12 -> RGB565 320x170
+```
+
+The demuxer cuts one access unit per PES packet; the decoder (stateful V4L2
+mem2mem) returns I420 pictures exported as dma-bufs; the ISP node of the same
+driver scales them to fit the panel and converts to RGB565 in hardware; the CPU
+copies the finished picture into a black 320x170 frame. The decoder reports the
+stream size by a source-change event at the first keyframe and then wants its
+picture queue built again (stop, free, request, queue, start), and the ISP is
+stopped around that so it never holds a freed picture. The structure follows
+the author's zerocast `recode` helper, which uses the same nodes.
+
+Measured on the device with the camera's 720p25 webcam stream:
+
+| | Frame rate | CPU |
+| --- | --- | --- |
+| Software decode of the 1080p HEVC stream (before) | 6-7 fps | 118 % of a core |
+| ffmpeg `h264_v4l2m2m` + software scaling | 13-17 fps | 55-68 % |
+| Native decoder + ISP (default) | 19+ fps | 12 % for the whole app |
+
+Offline, a recorded 15 s clip (365 pictures) goes through in 3.2 s using 0.57 s
+of CPU (`examples/hw_decode.rs` is the harness for that).
+
+**Fallbacks.** The native pipeline is tried first. It reads the codec from the
+stream's PMT and rejects anything but H.264 at once, freeing the UDP port. Then
+ffmpeg takes over: with the V4L2 decoder for H.264 (scaling in software), else in
+software (`framestep=2`, `fast_bilinear`, one filter thread). `ZEROGOPRO_DECODER`
+forces a choice: `sw` = ffmpeg software only, `ffmpeg-hw` = skip the native
+pipeline.
 
 Mode semantics follow the camera: the shutter endpoint is start/stop for video
 and start for a photo. The primary action label comes from the active preset

@@ -11,7 +11,7 @@ use crate::app::{
     config_path, demo_material, load_config, setup_rows, AppError, DemoState, Options,
 };
 use crate::ble::BleStatus;
-use crate::config::{Config, UiMode};
+use crate::config::{Config, PreviewSource, UiMode};
 use crate::http::HttpClient;
 use crate::model::{
     BleDevice, CameraInfo, CameraState, LinkState, MediaItem, Presets, PrimaryAction, WifiNetwork,
@@ -830,11 +830,12 @@ impl App {
         self.pending_preview = false;
         self.preview_status = format!("{} - STARTING", self.link.label());
         self.busy = Some("Starting preview".into());
+        let preview_source = self.config.preview_source;
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("zerogopro-preview-start".into())
             .spawn(move || {
-                let _ = tx.send(PreviewSession::start(&url));
+                let _ = tx.send(PreviewSession::start(&url, preview_source));
             })
             .ok();
         self.preview_rx = Some(rx);
@@ -1508,21 +1509,22 @@ impl App {
                 self.config.auto_wifi = !self.config.auto_wifi;
                 self.save_config("Auto Wi-Fi updated");
             }
-            4 => self.setup_poll_next(),
-            5 => {
+            4 => self.toggle_preview_source(),
+            5 => self.setup_poll_next(),
+            6 => {
                 self.config.keep_alive = !self.config.keep_alive;
                 self.save_config("Keep-alive updated");
             }
-            6 => {
+            7 => {
                 self.config.restore_wifi_on_exit = !self.config.restore_wifi_on_exit;
                 self.save_config("Wi-Fi restore setting saved");
             }
-            7 => {
+            8 => {
                 self.ui_mode = UiMode::Advanced;
                 self.apply_ui_mode();
                 self.set_page(Page::Wifi);
             }
-            8 => {
+            9 => {
                 if self.config.wifi_password.is_some() {
                     self.config.forget_wifi_password();
                     self.save_config("Saved Wi-Fi password cleared");
@@ -1544,23 +1546,33 @@ impl App {
                 self.config.auto_wifi = !self.config.auto_wifi;
                 self.save_config("Auto Wi-Fi updated");
             }
-            4 => {
+            4 => self.toggle_preview_source(),
+            5 => {
                 if delta < 0 {
                     self.setup_poll_previous();
                 } else {
                     self.setup_poll_next();
                 }
             }
-            5 => {
+            6 => {
                 self.config.keep_alive = !self.config.keep_alive;
                 self.save_config("Keep-alive updated");
             }
-            6 => {
+            7 => {
                 self.config.restore_wifi_on_exit = !self.config.restore_wifi_on_exit;
                 self.save_config("Wi-Fi restore setting saved");
             }
             _ => {}
         }
+    }
+
+    fn toggle_preview_source(&mut self) {
+        self.config.preview_source = self.config.preview_source.toggle();
+        let toast = match self.config.preview_source {
+            PreviewSource::Webcam => "Preview: webcam mode (720p H.264, hardware decode)",
+            PreviewSource::Stream => "Preview: normal stream (software decode, slower)",
+        };
+        self.save_config(toast);
     }
 
     fn setup_poll_next(&mut self) {

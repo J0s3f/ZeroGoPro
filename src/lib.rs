@@ -12,6 +12,7 @@ pub mod http;
 pub mod keymap;
 pub mod model;
 pub mod png;
+pub mod ts;
 pub mod ui;
 
 #[cfg(target_os = "linux")]
@@ -22,6 +23,9 @@ pub mod platform;
 
 #[cfg(target_os = "linux")]
 pub mod preview;
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub mod v4l2;
 
 #[cfg(target_os = "linux")]
 pub mod worker;

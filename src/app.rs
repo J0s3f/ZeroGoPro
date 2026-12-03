@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::config::{Config, UiMode};
+use crate::config::{Config, PreviewSource, UiMode};
 use crate::http::HttpClient;
 use crate::model::{
     CameraState, MediaItem, MediaList, Preset, PresetGroup, Presets, WifiNetwork, WifiStatus,
@@ -424,6 +424,14 @@ pub fn setup_rows(config: &Config) -> Vec<SetupRow> {
         SetupRow {
             label: "AUTO WI-FI",
             value: if config.auto_wifi { "ON" } else { "OFF" }.into(),
+        },
+        SetupRow {
+            label: "PREVIEW",
+            value: match config.preview_source {
+                PreviewSource::Webcam => "WEBCAM H.264",
+                PreviewSource::Stream => "NORMAL STREAM",
+            }
+            .into(),
         },
         SetupRow {
             label: "POLL",
