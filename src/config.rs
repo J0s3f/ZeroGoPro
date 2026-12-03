@@ -11,6 +11,8 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::model::WifiAdapter;
+
 pub const DEFAULT_CAMERA_URL: &str = "http://10.5.5.9:8080";
 pub const DEFAULT_POLL_MS: u64 = 1000;
 
@@ -79,6 +81,63 @@ impl PreviewSource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiBand {
+    Ghz2,
+    Ghz5,
+}
+
+impl WifiBand {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ghz2 => "2.4 GHz",
+            Self::Ghz5 => "5 GHz",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Ghz2 => Self::Ghz5,
+            Self::Ghz5 => Self::Ghz2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraWifiConfig {
+    /// An unset adapter follows the built-in adapter as devices come and go.
+    pub adapter: Option<String>,
+    pub exclusive: bool,
+    pub band: WifiBand,
+}
+
+impl Default for CameraWifiConfig {
+    fn default() -> Self {
+        Self {
+            adapter: None,
+            exclusive: false,
+            band: WifiBand::Ghz5,
+        }
+    }
+}
+
+impl CameraWifiConfig {
+    pub fn adapter_index(&self, adapters: &[WifiAdapter]) -> usize {
+        adapters
+            .iter()
+            .position(|adapter| Some(adapter.device.as_str()) == self.adapter.as_deref())
+            .unwrap_or(0)
+    }
+
+    pub fn effective_band(&self, adapter: &WifiAdapter) -> WifiBand {
+        if adapter.supports_5ghz {
+            self.band
+        } else {
+            WifiBand::Ghz2
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub camera_url: String,
@@ -89,6 +148,7 @@ pub struct Config {
     pub ble_address: Option<String>,
     pub ble_name: Option<String>,
     pub auto_wifi: bool,
+    pub camera_wifi: CameraWifiConfig,
     pub preview_source: PreviewSource,
     pub poll_ms: u64,
     pub keep_alive: bool,
@@ -106,6 +166,7 @@ impl Default for Config {
             ble_address: None,
             ble_name: None,
             auto_wifi: true,
+            camera_wifi: CameraWifiConfig::default(),
             preview_source: PreviewSource::Webcam,
             poll_ms: DEFAULT_POLL_MS,
             keep_alive: true,
@@ -166,6 +227,15 @@ impl Config {
                 "ble_address" => config.ble_address = non_empty(value),
                 "ble_name" => config.ble_name = non_empty(value),
                 "auto_wifi" => config.auto_wifi = parse_bool(value).unwrap_or(true),
+                "camera_wifi_adapter" => config.camera_wifi.adapter = non_empty(value),
+                "camera_wifi_exclusive" => {
+                    config.camera_wifi.exclusive = parse_bool(value).unwrap_or(false)
+                }
+                "camera_wifi_band" => match value {
+                    "2.4" => config.camera_wifi.band = WifiBand::Ghz2,
+                    "5" => config.camera_wifi.band = WifiBand::Ghz5,
+                    _ => {}
+                },
                 "preview_source" => {
                     if let Some(source) = PreviewSource::parse(value) {
                         config.preview_source = source;
@@ -229,6 +299,21 @@ impl Config {
             out.push_str(&format!("ble_name={}\n", quote_if_needed(name)));
         }
         out.push_str(&format!("auto_wifi={}\n", self.auto_wifi));
+        if let Some(adapter) = &self.camera_wifi.adapter {
+            out.push_str(&format!(
+                "camera_wifi_adapter={}\n",
+                quote_if_needed(adapter)
+            ));
+        }
+        out.push_str(&format!(
+            "camera_wifi_exclusive={}\n",
+            self.camera_wifi.exclusive
+        ));
+        let band = match self.camera_wifi.band {
+            WifiBand::Ghz2 => "2.4",
+            WifiBand::Ghz5 => "5",
+        };
+        out.push_str(&format!("camera_wifi_band={band}\n"));
         out.push_str(&format!(
             "preview_source={}\n",
             self.preview_source.as_str()

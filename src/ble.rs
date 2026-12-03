@@ -19,6 +19,8 @@ use zbus::message::Type as MessageType;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use zbus::MatchRule;
 
+use crate::config::WifiBand;
+
 type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
 const ADAPTER_SERVICE: &str = "org.bluez";
@@ -257,8 +259,7 @@ impl BleSession {
         self.command(CMD_PAIRING_COMPLETE, &[])
     }
 
-    /// Write an 8-bit camera setting. Setting 178 is the wireless band
-    /// (0 = 2.4 GHz, 1 = 5 GHz); the CardPuter radio is 2.4 GHz only.
+    /// Write an 8-bit camera setting.
     pub fn set_setting(&self, id: u8, value: u8) -> Result<(), String> {
         let path = self
             .chars
@@ -276,7 +277,17 @@ impl BleSession {
     }
 
     pub fn set_wireless_band_2g(&self) -> Result<(), String> {
-        self.set_setting(178, 0)
+        self.set_wireless_band(WifiBand::Ghz2)
+    }
+
+    pub fn set_wireless_band(&self, band: WifiBand) -> Result<(), String> {
+        self.set_setting(
+            178,
+            match band {
+                WifiBand::Ghz2 => 0,
+                WifiBand::Ghz5 => 1,
+            },
+        )
     }
 
     pub fn reboot(&self) -> Result<(), String> {

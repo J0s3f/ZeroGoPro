@@ -636,6 +636,13 @@ impl MediaList {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiAdapter {
+    pub device: String,
+    pub usb: bool,
+    pub supports_5ghz: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WifiNetwork {
     pub ssid: String,

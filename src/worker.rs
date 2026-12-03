@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 
 use crate::api::GoProClient;
 use crate::ble::{self, BleDevice, BleSession, BleStatus};
-use crate::config::Config;
+use crate::config::{CameraWifiConfig, Config};
 use crate::model::{
-    CameraInfo, CameraState, LinkState, MediaItem, MediaList, Presets, WifiNetwork, WifiStatus,
+    CameraInfo, CameraState, LinkState, MediaItem, MediaList, Presets, WifiAdapter, WifiNetwork,
+    WifiStatus,
 };
 use crate::platform::lan;
 use crate::platform::usb;
@@ -91,6 +92,7 @@ pub enum Event {
     Presets(Presets),
     Media(MediaList),
     WifiStatus(WifiStatus),
+    WifiAdapters(Vec<WifiAdapter>),
     WifiNetworks(Vec<WifiNetwork>),
     WifiConnected {
         ssid: String,
@@ -130,6 +132,8 @@ struct Worker {
     camera_wifi_started: Arc<AtomicBool>,
     http: GoProClient,
     configured_url: String,
+    camera_wifi_config: CameraWifiConfig,
+    last_wifi_probe: Instant,
     http_kind: Option<HttpKind>,
     http_connected: bool,
     usb_url: Option<String>,
@@ -173,10 +177,7 @@ impl WorkerHandle {
         let join = thread::Builder::new()
             .name("zerogopro-camera".into())
             .spawn(move || {
-                let initial_url = shared
-                    .lock()
-                    .map(|cfg| cfg.camera_url.clone())
-                    .unwrap_or_else(|_| DEFAULT_CAMERA_URL.to_string());
+                let initial = shared.lock().map(|cfg| cfg.clone()).unwrap_or_default();
                 let mut worker = Worker {
                     config: shared,
                     wifi: WifiManager::detect(),
@@ -184,8 +185,10 @@ impl WorkerHandle {
                     cancel: cancel2,
                     stopping: stopping2,
                     camera_wifi_started: camera_wifi_started2,
-                    http: make_client_from(&initial_url),
-                    configured_url: initial_url,
+                    http: make_client_from(&initial.camera_url),
+                    configured_url: initial.camera_url,
+                    camera_wifi_config: initial.camera_wifi,
+                    last_wifi_probe: Instant::now(),
                     http_kind: None,
                     http_connected: false,
                     usb_url: None,
@@ -260,6 +263,9 @@ impl Worker {
     fn initialize(&mut self) {
         let _ = self.tx.send(Event::BleStatus(ble::ble_status()));
         let _ = self.tx.send(Event::WifiStatus(self.wifi.status()));
+        let _ = self
+            .tx
+            .send(Event::WifiAdapters(self.wifi.adapters().to_vec()));
 
         if let Some(url) = usb::detect() {
             self.usb_url = Some(url.clone());
@@ -318,6 +324,21 @@ impl Worker {
 
     fn tick(&mut self) {
         let cfg = self.cfg();
+        if self.last_wifi_probe.elapsed() >= Duration::from_secs(3) {
+            self.refresh_wifi_adapters();
+        }
+        if self.camera_wifi_config != cfg.camera_wifi {
+            self.camera_wifi_config.clone_from(&cfg.camera_wifi);
+            if self.wifi.has_camera_ap() {
+                self.wifi.disconnect_camera_ap();
+                if self.http_kind == Some(HttpKind::Wifi) {
+                    self.http_connected = false;
+                    self.http_kind = None;
+                    self.emit_link();
+                }
+                let _ = self.tx.send(Event::WifiStatus(self.wifi.status()));
+            }
+        }
         if self.http_kind != Some(HttpKind::Usb) && self.configured_url != cfg.camera_url {
             self.configured_url.clone_from(&cfg.camera_url);
             if !self.http.same_endpoint(&cfg.camera_url) {
@@ -558,7 +579,7 @@ impl Worker {
                     let _ = self.tx.send(Event::Toast("No USB camera found".into()));
                 }
             }
-            Cmd::WifiScan => match self.wifi.scan() {
+            Cmd::WifiScan => match self.wifi.scan(&self.cfg().camera_wifi) {
                 Ok(networks) => {
                     let _ = self.tx.send(Event::WifiNetworks(networks));
                 }
@@ -573,9 +594,24 @@ impl Worker {
                 remember,
             } => {
                 let camera = is_gopro_ssid(ssid);
+                if !camera {
+                    self.wifi.disconnect_camera_ap();
+                }
                 let previous = (!camera).then(|| self.wifi.status().current).flatten();
                 let result = if camera {
-                    self.connect_camera_ap(ssid, (!open).then_some(password.as_str()))
+                    let config = self.cfg().camera_wifi;
+                    self.refresh_wifi_adapters();
+                    self.wifi
+                        .camera_adapter(&config)
+                        .cloned()
+                        .and_then(|adapter| {
+                            self.connect_camera_ap(
+                                &adapter,
+                                &config,
+                                ssid,
+                                (!open).then_some(password.as_str()),
+                            )
+                        })
                 } else {
                     self.wifi.connect(ssid, Some(password), open)
                 };
@@ -856,6 +892,15 @@ impl Worker {
                 .send(Event::Toast("Camera found on the current network".into()));
             return;
         }
+        let config = self.cfg().camera_wifi;
+        self.refresh_wifi_adapters();
+        let adapter = match self.wifi.camera_adapter(&config) {
+            Ok(adapter) => adapter.clone(),
+            Err(error) => {
+                let _ = self.tx.send(Event::Error(error));
+                return;
+            }
+        };
         let Some(ble) = &self.ble else { return };
         let credentials = match ble.read_wifi() {
             Ok(credentials) if !credentials.ssid.is_empty() => credentials,
@@ -870,10 +915,9 @@ impl Worker {
                 return;
             }
         };
-        // The Cardputer's radio is 2.4 GHz only; a camera left on 5 GHz would
-        // start an AP that can never be found. A failure here is not fatal (a
-        // camera already on 2.4 GHz may refuse the write while busy).
-        if let Err(error) = ble.set_wireless_band_2g() {
+        let band = config.effective_band(&adapter);
+        // A camera already on the requested band may refuse the write while busy.
+        if let Err(error) = ble.set_wireless_band(band) {
             trace(|| format!("wireless band: {error}"));
         }
         if self.stopping.load(Ordering::Relaxed) {
@@ -881,10 +925,16 @@ impl Worker {
         }
         let _ = ble.enable_wifi();
         let _ = self.tx.send(Event::Toast(format!(
-            "Joining camera Wi-Fi {}",
-            credentials.ssid
+            "Camera Wi-Fi on {} ({})",
+            adapter.device,
+            band.label()
         )));
-        match self.connect_camera_ap(&credentials.ssid, Some(&credentials.password)) {
+        match self.connect_camera_ap(
+            &adapter,
+            &config,
+            &credentials.ssid,
+            Some(&credentials.password),
+        ) {
             Ok(()) => {
                 let _ = self.tx.send(Event::WifiStatus(self.wifi.status()));
                 let _ = self.tx.send(Event::WifiUpgraded {
@@ -897,25 +947,39 @@ impl Worker {
                 }
             }
             Err(error) => {
-                let message = if error.contains("No network with SSID") {
-                    "Camera Wi-Fi AP not found (set to 2.4 GHz). Retry with F, or use USB (U)."
-                        .to_string()
-                } else {
-                    format!("Camera Wi-Fi failed: {error}")
-                };
-                let _ = self.tx.send(Event::Error(message));
+                let _ = self
+                    .tx
+                    .send(Event::Error(format!("Camera Wi-Fi failed: {error}")));
             }
         }
     }
 
-    fn connect_camera_ap(&mut self, ssid: &str, password: Option<&str>) -> Result<(), String> {
+    fn refresh_wifi_adapters(&mut self) {
+        self.last_wifi_probe = Instant::now();
+        if self.wifi.refresh_adapters() {
+            let _ = self
+                .tx
+                .send(Event::WifiAdapters(self.wifi.adapters().to_vec()));
+            let _ = self.tx.send(Event::WifiStatus(self.wifi.status()));
+        }
+    }
+
+    fn connect_camera_ap(
+        &mut self,
+        adapter: &WifiAdapter,
+        config: &CameraWifiConfig,
+        ssid: &str,
+        password: Option<&str>,
+    ) -> Result<(), String> {
         // Pair this with stop(): if shutdown does not wait for this worker,
         // this check prevents the worker from creating the interface afterward.
         self.camera_wifi_started.store(true, Ordering::SeqCst);
         if self.stopping.load(Ordering::SeqCst) {
             return Err("Wi-Fi connection cancelled".into());
         }
-        self.wifi.connect_camera_ap(ssid, password, &self.stopping)
+        self.camera_wifi_config.clone_from(config);
+        self.wifi
+            .connect_camera_ap(adapter, config, ssid, password, &self.stopping)
     }
 
     fn use_wifi_camera(&mut self, prefer_default: bool) {

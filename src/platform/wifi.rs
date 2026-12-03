@@ -2,8 +2,8 @@
 // Copyright © 2026 Josef H.B. Schneider <git@netpage.dk>
 //! Wi-Fi control through NetworkManager (`nmcli`).
 //!
-//! GoPro access points use a second client interface on the built-in radio.
-//! Ordinary network selection continues to use the primary interface.
+//! GoPro access points use the selected radio. Ordinary network selection
+//! continues to use the primary interface.
 
 use std::fs;
 use std::io::Read;
@@ -14,63 +14,86 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::model::{WifiNetwork, WifiStatus};
+use crate::config::{CameraWifiConfig, WifiBand};
+use crate::model::{WifiAdapter, WifiNetwork, WifiStatus};
 
 pub struct WifiManager {
-    pub available: bool,
-    pub device: String,
+    adapters: Vec<WifiAdapter>,
     error: Option<String>,
     camera: Option<CameraWifi>,
 }
 
 impl WifiManager {
     pub fn detect() -> Self {
-        match run_nmcli(
-            &["-t", "-f", "DEVICE,TYPE", "device"],
+        let mut manager = Self {
+            adapters: Vec::new(),
+            error: None,
+            camera: None,
+        };
+        manager.refresh_adapters();
+        manager
+    }
+
+    pub fn refresh_adapters(&mut self) -> bool {
+        let Ok(output) = run_nmcli(
+            &[
+                "-t",
+                "-f",
+                "GENERAL.DEVICE,GENERAL.TYPE,WIFI-PROPERTIES.5GHZ",
+                "device",
+                "show",
+            ],
             Duration::from_secs(5),
-        ) {
-            Ok(output) => {
-                for line in output.lines() {
-                    let fields = split_terse(line);
-                    if fields.len() >= 2
-                        && fields[1].eq_ignore_ascii_case("wifi")
-                        && !fields[0].is_empty()
-                        && fields[0] != CAMERA_DEVICE
-                    {
-                        return Self {
-                            available: true,
-                            device: fields[0].clone(),
-                            error: None,
-                            camera: None,
-                        };
-                    }
-                }
-                Self {
-                    available: false,
-                    device: String::new(),
-                    error: Some("no Wi-Fi device reported by NetworkManager".into()),
-                    camera: None,
-                }
-            }
-            Err(error) => Self {
-                available: false,
-                device: String::new(),
-                error: Some(error),
-                camera: None,
-            },
+        ) else {
+            self.error = Some("Cannot read Wi-Fi adapters from NetworkManager".into());
+            return false;
+        };
+        let adapters = parse_adapters(&output, |name| {
+            fs::read_link(
+                Path::new("/sys/class/net")
+                    .join(name)
+                    .join("device/subsystem"),
+            )
+            .is_ok_and(|path| path.ends_with("usb"))
+        });
+        self.error = None;
+        if adapters == self.adapters {
+            return false;
         }
+        self.adapters = adapters;
+        true
+    }
+
+    pub fn adapters(&self) -> &[WifiAdapter] {
+        &self.adapters
+    }
+
+    pub fn camera_adapter(&self, config: &CameraWifiConfig) -> Result<&WifiAdapter, String> {
+        self.adapters
+            .get(config.adapter_index(&self.adapters))
+            .ok_or_else(|| self.no_adapter())
+    }
+
+    fn no_adapter(&self) -> String {
+        self.error
+            .clone()
+            .unwrap_or_else(|| "No Wi-Fi adapter is available".into())
+    }
+
+    fn primary(&self) -> Result<&str, String> {
+        self.adapters
+            .first()
+            .map(|adapter| adapter.device.as_str())
+            .ok_or_else(|| self.no_adapter())
     }
 
     pub fn status(&self) -> WifiStatus {
-        if !self.available {
+        let Ok(device) = self.primary() else {
             return WifiStatus {
-                available: false,
-                device: self.device.clone(),
-                current: None,
-                ip: None,
-                error: self.error.clone(),
+                error: Some(self.no_adapter()),
+                ..WifiStatus::default()
             };
-        }
+        };
         match run_nmcli(
             &[
                 "-t",
@@ -78,7 +101,7 @@ impl WifiManager {
                 "GENERAL.CONNECTION,GENERAL.STATE,IP4.ADDRESS",
                 "device",
                 "show",
-                &self.device,
+                device,
             ],
             Duration::from_secs(5),
         ) {
@@ -86,7 +109,7 @@ impl WifiManager {
                 let (current, ip) = parse_status(&output);
                 WifiStatus {
                     available: true,
-                    device: self.device.clone(),
+                    device: device.into(),
                     current,
                     ip,
                     error: None,
@@ -94,7 +117,7 @@ impl WifiManager {
             }
             Err(error) => WifiStatus {
                 available: true,
-                device: self.device.clone(),
+                device: device.into(),
                 current: None,
                 ip: None,
                 error: Some(error),
@@ -102,23 +125,20 @@ impl WifiManager {
         }
     }
 
-    pub fn scan(&self) -> Result<Vec<WifiNetwork>, String> {
-        if !self.available {
-            return Err(self
-                .error
-                .clone()
-                .unwrap_or_else(|| "NetworkManager is unavailable".into()));
+    pub fn scan(&self, config: &CameraWifiConfig) -> Result<Vec<WifiNetwork>, String> {
+        let primary = self.primary()?;
+        let adapter = self.camera_adapter(config)?;
+        let mut networks = parse_scan(&scan_on(primary, None)?);
+        if adapter.device != primary {
+            let camera = parse_scan(&scan_on(&adapter.device, None)?);
+            networks.retain(|network| !network.gopro);
+            networks.splice(0..0, camera.into_iter().filter(|network| network.gopro));
         }
-        scan_on(&self.device, None)
+        Ok(networks)
     }
 
     pub fn connect(&self, ssid: &str, password: Option<&str>, open: bool) -> Result<(), String> {
-        if !self.available {
-            return Err(self
-                .error
-                .clone()
-                .unwrap_or_else(|| "NetworkManager is unavailable".into()));
-        }
+        let device = self.primary()?;
         if ssid.trim().is_empty() {
             return Err("empty network name".into());
         }
@@ -126,16 +146,9 @@ impl WifiManager {
         if !open && password.is_empty() {
             return Err("this network needs a password".into());
         }
-        let _ = wait_for_ssid(&self.device, ssid, Duration::from_secs(25), None);
+        let _ = wait_for_ssid(device, ssid, Duration::from_secs(25), None, None);
         let mut args = vec![
-            "--wait",
-            "30",
-            "device",
-            "wifi",
-            "connect",
-            ssid,
-            "ifname",
-            &self.device,
+            "--wait", "30", "device", "wifi", "connect", ssid, "ifname", device,
         ];
         if !open {
             // nmcli has no stdin-only password option for a one-shot connect.
@@ -153,24 +166,24 @@ impl WifiManager {
     /// connection is in use. A failed join is cleaned up before a retry.
     pub fn connect_camera_ap(
         &mut self,
+        adapter: &WifiAdapter,
+        config: &CameraWifiConfig,
         ssid: &str,
         password: Option<&str>,
         stopping: &AtomicBool,
     ) -> Result<(), String> {
-        if !self.available {
-            return Err(self
-                .error
-                .clone()
-                .unwrap_or_else(|| "NetworkManager is unavailable".into()));
-        }
         if ssid.trim().is_empty() || password == Some("") {
             return Err("camera Wi-Fi credentials are missing".into());
         }
         self.disconnect_camera_ap();
-        let camera = CameraWifi::create(&self.device, stopping)?;
-        camera.join(ssid, password, stopping)?;
+        let mut camera = CameraWifi::create(&adapter.device, config.exclusive, stopping)?;
+        camera.join(ssid, password, config.effective_band(adapter), stopping)?;
         self.camera = Some(camera);
         Ok(())
+    }
+
+    pub fn has_camera_ap(&self) -> bool {
+        self.camera.is_some()
     }
 
     pub fn disconnect_camera_ap(&mut self) {
@@ -178,9 +191,7 @@ impl WifiManager {
     }
 
     pub fn restore(&self, ssid: &str) -> Result<(), String> {
-        if !self.available {
-            return Err("NetworkManager is unavailable".into());
-        }
+        let device = self.primary()?;
         run_nmcli(
             &[
                 "--wait",
@@ -190,7 +201,7 @@ impl WifiManager {
                 "id",
                 ssid,
                 "ifname",
-                &self.device,
+                device,
             ],
             Duration::from_secs(40),
         )?;
@@ -198,12 +209,37 @@ impl WifiManager {
     }
 }
 
-fn scan_on(device: &str, stopping: Option<&AtomicBool>) -> Result<Vec<WifiNetwork>, String> {
-    let output = run_command(
+fn parse_adapters(output: &str, is_usb: impl Fn(&str) -> bool) -> Vec<WifiAdapter> {
+    let mut adapters: Vec<_> = output
+        .split("\n\n")
+        .filter_map(|record| {
+            let property = |key| {
+                record
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find_map(|(name, value)| (name == key).then_some(value))
+            };
+            let device = property("GENERAL.DEVICE")?;
+            if property("GENERAL.TYPE") != Some("wifi") || device == CAMERA_DEVICE {
+                return None;
+            }
+            Some(WifiAdapter {
+                device: device.into(),
+                usb: is_usb(device),
+                supports_5ghz: property("WIFI-PROPERTIES.5GHZ") == Some("yes"),
+            })
+        })
+        .collect();
+    adapters.sort_by(|a, b| a.usb.cmp(&b.usb).then_with(|| a.device.cmp(&b.device)));
+    adapters
+}
+
+fn scan_on(device: &str, stopping: Option<&AtomicBool>) -> Result<String, String> {
+    run_command(
         Command::new("nmcli").args(&[
             "-t",
             "-f",
-            "IN-USE,SSID,SIGNAL,SECURITY",
+            "IN-USE,SSID,SIGNAL,SECURITY,FREQ",
             "device",
             "wifi",
             "list",
@@ -214,8 +250,7 @@ fn scan_on(device: &str, stopping: Option<&AtomicBool>) -> Result<Vec<WifiNetwor
         ]),
         Duration::from_secs(12),
         stopping,
-    )?;
-    Ok(parse_scan(&output))
+    )
 }
 
 /// After a Bluetooth enable command or band change, the AP can take time to appear.
@@ -223,11 +258,29 @@ fn wait_for_ssid(
     device: &str,
     ssid: &str,
     timeout: Duration,
+    band: Option<WifiBand>,
     stopping: Option<&AtomicBool>,
 ) -> bool {
     let deadline = Instant::now() + timeout;
     while !is_stopping(stopping) {
-        if scan_on(device, stopping).is_ok_and(|networks| networks.iter().any(|n| n.ssid == ssid)) {
+        if scan_on(device, stopping).is_ok_and(|scan| {
+            scan.lines().any(|line| {
+                let fields = split_terse(line);
+                fields.get(1).is_some_and(|name| name == ssid)
+                    && band.map_or(true, |band| {
+                        fields.get(4).is_some_and(|frequency| {
+                            frequency
+                                .split_whitespace()
+                                .next()
+                                .and_then(|mhz| mhz.parse::<u16>().ok())
+                                .is_some_and(|mhz| match band {
+                                    WifiBand::Ghz2 => (2400..2500).contains(&mhz),
+                                    WifiBand::Ghz5 => (4900..5925).contains(&mhz),
+                                })
+                        })
+                    })
+            })
+        }) {
             return true;
         }
         if Instant::now() >= deadline {
@@ -242,31 +295,43 @@ const CAMERA_DEVICE: &str = "zerogopro-wifi";
 const CAMERA_PROFILE: &str = "570c28bf-a72a-46ec-99f9-68e9e107cea9";
 
 struct CameraWifi {
+    device: String,
+    virtual_device: bool,
+    exclusive: bool,
+    previous_profile: Option<String>,
+    reenable_autoconnect: bool,
     // The abstract socket is released even if the process is killed. Holding
     // it keeps another app instance from removing an interface in active use.
     _lock: UnixListener,
 }
 
 impl CameraWifi {
-    fn create(parent: &str, stopping: &AtomicBool) -> Result<Self, String> {
+    fn create(parent: &str, exclusive: bool, stopping: &AtomicBool) -> Result<Self, String> {
         let addr = SocketAddr::from_abstract_name(b"zerogopro.camera-wifi")
             .map_err(|error| error.to_string())?;
         let lock = UnixListener::bind_addr(&addr)
             .map_err(|error| format!("Cannot reserve the camera Wi-Fi interface: {error}"))?;
 
-        let net = Path::new("/sys/class/net");
-        let camera = net.join(CAMERA_DEVICE);
+        Self::delete_profile();
+        let camera = Path::new("/sys/class/net").join(CAMERA_DEVICE);
         if camera.exists() {
-            let parent_radio = net.join(parent).join("phy80211");
-            let camera_radio = fs::canonicalize(camera.join("phy80211"));
-            if !matches!((camera_radio, fs::canonicalize(parent_radio)), (Ok(a), Ok(b)) if a == b) {
-                return Err(format!(
-                    "Interface {CAMERA_DEVICE} belongs to another device"
-                ));
+            if !camera.join("phy80211").exists() {
+                return Err(format!("Interface {CAMERA_DEVICE} is already in use"));
             }
             // Reclaim the dedicated interface if an earlier app was killed.
-            Self::delete_profile();
             run_iw(&["dev", CAMERA_DEVICE, "del"])?;
+        }
+        let state = device_state(parent)?;
+        let virtual_device = !exclusive && state.busy;
+        if !virtual_device {
+            return Ok(Self {
+                device: parent.into(),
+                virtual_device,
+                exclusive,
+                previous_profile: None,
+                reenable_autoconnect: false,
+                _lock: lock,
+            });
         }
         run_iw(&[
             "dev",
@@ -276,8 +341,20 @@ impl CameraWifi {
             CAMERA_DEVICE,
             "type",
             "managed",
-        ])?;
-        let camera = Self { _lock: lock };
+        ])
+        .map_err(|error| {
+            format!(
+                "{parent} needs a second Wi-Fi client. Try EXCLUSIVE or another adapter. {error}"
+            )
+        })?;
+        let camera = Self {
+            device: CAMERA_DEVICE.into(),
+            virtual_device,
+            exclusive,
+            previous_profile: None,
+            reenable_autoconnect: false,
+            _lock: lock,
+        };
 
         // NetworkManager sees the new device asynchronously and initially
         // treats it as unmanaged. Disable autoconnect before handing it over.
@@ -306,13 +383,24 @@ impl CameraWifi {
     }
 
     fn join(
-        &self,
+        &mut self,
         ssid: &str,
         password: Option<&str>,
+        band: WifiBand,
         stopping: &AtomicBool,
     ) -> Result<(), String> {
-        if !wait_for_ssid(CAMERA_DEVICE, ssid, Duration::from_secs(45), Some(stopping)) {
-            return Err(format!("No network with SSID '{ssid}' found"));
+        if !wait_for_ssid(
+            &self.device,
+            ssid,
+            Duration::from_secs(45),
+            Some(band),
+            Some(stopping),
+        ) {
+            return Err(format!(
+                "Camera Wi-Fi '{ssid}' not found on {} ({})",
+                self.device,
+                band.label()
+            ));
         }
         // The camera's DHCP server can be slow. Configure only a host route
         // to the camera so the other interface keeps all its regular routes.
@@ -324,7 +412,7 @@ impl CameraWifi {
             "type",
             "wifi",
             "ifname",
-            CAMERA_DEVICE,
+            &self.device,
             "con-name",
             "ZeroGoPro Camera",
             "connection.uuid",
@@ -333,6 +421,11 @@ impl CameraWifi {
             "no",
             "ssid",
             ssid,
+            "802-11-wireless.band",
+            match band {
+                WifiBand::Ghz2 => "bg",
+                WifiBand::Ghz5 => "a",
+            },
             "ipv4.method",
             "manual",
             "ipv4.addresses",
@@ -347,10 +440,30 @@ impl CameraWifi {
         if let Some(password) = password {
             args.extend(["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", password]);
         }
-        // Remove a stale in-memory profile, even if its interface went away.
-        Self::delete_profile();
         run_nmcli(&args, Duration::from_secs(5))?;
-        run_command(
+        if !self.virtual_device {
+            let state = device_state(&self.device)?;
+            if self.exclusive {
+                self.previous_profile = state.profile;
+            } else {
+                // An idle adapter might start autoconnecting during the scan.
+                // Prevent a new association until our explicit activation.
+                if state.autoconnect {
+                    run_nmcli(
+                        &["device", "set", &self.device, "autoconnect", "no"],
+                        Duration::from_secs(3),
+                    )?;
+                    self.reenable_autoconnect = true;
+                }
+                if state.busy || device_state(&self.device)?.busy {
+                    return Err(format!(
+                        "{} is now in use. Retry to keep its connection or select EXCLUSIVE.",
+                        self.device
+                    ));
+                }
+            }
+        }
+        let result = run_command(
             Command::new("nmcli").args([
                 "--wait",
                 "30",
@@ -359,12 +472,13 @@ impl CameraWifi {
                 "uuid",
                 CAMERA_PROFILE,
                 "ifname",
-                CAMERA_DEVICE,
+                &self.device,
             ]),
             Duration::from_secs(35),
             Some(stopping),
-        )?;
-        Ok(())
+        );
+        self.restore_autoconnect();
+        result.map(|_| ())
     }
 
     fn delete_profile() {
@@ -373,15 +487,91 @@ impl CameraWifi {
             Duration::from_secs(3),
         );
     }
+
+    fn restore_autoconnect(&mut self) {
+        if self.reenable_autoconnect
+            && run_nmcli(
+                &["device", "set", &self.device, "autoconnect", "yes"],
+                Duration::from_secs(3),
+            )
+            .is_ok()
+        {
+            self.reenable_autoconnect = false;
+        }
+    }
 }
 
 impl Drop for CameraWifi {
     fn drop(&mut self) {
         Self::delete_profile();
-        if let Err(error) = run_iw(&["dev", CAMERA_DEVICE, "del"]) {
-            crate::worker::trace(|| format!("Cannot remove camera Wi-Fi interface: {error}"));
+        if self.virtual_device {
+            if Path::new("/sys/class/net").join(&self.device).exists() {
+                if let Err(error) = run_iw(&["dev", &self.device, "del"]) {
+                    crate::worker::trace(|| {
+                        format!("Cannot remove camera Wi-Fi interface: {error}")
+                    });
+                }
+            }
+        } else {
+            self.restore_autoconnect();
+            if let Some(previous) = &self.previous_profile {
+                let result = run_nmcli(
+                    &[
+                        "--wait",
+                        "0",
+                        "connection",
+                        "up",
+                        "uuid",
+                        previous,
+                        "ifname",
+                        &self.device,
+                    ],
+                    Duration::from_secs(5),
+                );
+                if let Err(error) = result {
+                    crate::worker::trace(|| {
+                        format!("Cannot restore Wi-Fi on {}: {error}", self.device)
+                    });
+                }
+            }
         }
     }
+}
+
+struct DeviceState {
+    profile: Option<String>,
+    autoconnect: bool,
+    busy: bool,
+}
+
+fn device_state(device: &str) -> Result<DeviceState, String> {
+    let output = run_nmcli(
+        &[
+            "-t",
+            "-f",
+            "GENERAL.CON-UUID,GENERAL.AUTOCONNECT,GENERAL.STATE",
+            "device",
+            "show",
+            device,
+        ],
+        Duration::from_secs(5),
+    )?;
+    let property = |key| {
+        output
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find_map(|(name, value)| (name == key).then_some(value))
+    };
+    let profile = property("GENERAL.CON-UUID")
+        .filter(|value| !value.is_empty() && *value != "--")
+        .map(str::to_string);
+    let state: Option<u16> =
+        property("GENERAL.STATE").and_then(|value| value.split_whitespace().next()?.parse().ok());
+    Ok(DeviceState {
+        busy: profile.is_some() || !matches!(state, Some(30 | 120)),
+        profile,
+        autoconnect: property("GENERAL.AUTOCONNECT") == Some("yes"),
+    })
 }
 
 /// Reconnect to the previous network after the app exits, without waiting for
@@ -578,6 +768,29 @@ fn run_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_physical_adapters_with_the_built_in_radio_first() {
+        let output = "GENERAL.DEVICE:wlan1\nGENERAL.TYPE:wifi\nWIFI-PROPERTIES.5GHZ:yes\n\n\
+                      GENERAL.DEVICE:zerogopro-wifi\nGENERAL.TYPE:wifi\nWIFI-PROPERTIES.5GHZ:no\n\n\
+                      GENERAL.DEVICE:p2p-dev-wlan0\nGENERAL.TYPE:wifi-p2p\n\n\
+                      GENERAL.DEVICE:wlan0\nGENERAL.TYPE:wifi\nWIFI-PROPERTIES.5GHZ:no\n";
+        assert_eq!(
+            parse_adapters(output, |name| name == "wlan1"),
+            vec![
+                WifiAdapter {
+                    device: "wlan0".into(),
+                    usb: false,
+                    supports_5ghz: false
+                },
+                WifiAdapter {
+                    device: "wlan1".into(),
+                    usb: true,
+                    supports_5ghz: true
+                },
+            ],
+        );
+    }
 
     #[test]
     fn parses_scan_and_dedups() {

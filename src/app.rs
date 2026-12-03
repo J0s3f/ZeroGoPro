@@ -14,8 +14,8 @@ use serde_json::json;
 use crate::config::{Config, PreviewSource, UiMode};
 use crate::http::HttpClient;
 use crate::model::{
-    CameraState, MediaItem, MediaList, Preset, PresetGroup, Presets, WifiNetwork, WifiStatus,
-    GROUP_PHOTO, GROUP_TIMELAPSE, GROUP_VIDEO,
+    CameraState, MediaItem, MediaList, Preset, PresetGroup, Presets, WifiAdapter, WifiNetwork,
+    WifiStatus, GROUP_PHOTO, GROUP_TIMELAPSE, GROUP_VIDEO,
 };
 use crate::ui::{demo_view, render, Page, SetupRow};
 
@@ -349,7 +349,7 @@ fn render_demo(options: &Options, path: &Path) -> Result<(), AppError> {
         ip: Some("10.5.5.2".into()),
         error: None,
     };
-    let rows = setup_rows(&config);
+    let rows = setup_rows(&config, &[]);
     let mut view = demo_view(
         options.ui_mode.unwrap_or(config.ui_mode),
         options.page.unwrap_or(Page::Live),
@@ -399,12 +399,37 @@ fn render_demo(options: &Options, path: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-pub fn setup_rows(config: &Config) -> Vec<SetupRow> {
+pub const BASE_SETUP_ROWS: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraWifiOption {
+    Mode,
+    Adapter,
+    Band,
+}
+
+pub fn camera_wifi_options(
+    config: &Config,
+    adapters: &[WifiAdapter],
+) -> impl Iterator<Item = CameraWifiOption> {
+    let adapter = adapters.get(config.camera_wifi.adapter_index(adapters));
+    [
+        Some(CameraWifiOption::Mode),
+        (adapters.len() > 1).then_some(CameraWifiOption::Adapter),
+        adapter
+            .is_some_and(|adapter| adapter.supports_5ghz)
+            .then_some(CameraWifiOption::Band),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+pub fn setup_rows(config: &Config, adapters: &[WifiAdapter]) -> Vec<SetupRow> {
     let mode = match config.ui_mode {
         UiMode::Basic => "BASIC",
         UiMode::Advanced => "ADVANCED",
     };
-    vec![
+    let mut rows = vec![
         SetupRow {
             label: "CAMERA URL",
             value: config.camera_url.clone(),
@@ -463,7 +488,96 @@ pub fn setup_rows(config: &Config) -> Vec<SetupRow> {
             }
             .into(),
         },
-    ]
+    ];
+    let adapter = adapters.get(config.camera_wifi.adapter_index(adapters));
+    rows.extend(camera_wifi_options(config, adapters).map(|option| {
+        match option {
+            CameraWifiOption::Mode => SetupRow {
+                label: "WI-FI MODE",
+                value: if config.camera_wifi.exclusive {
+                    "EXCLUSIVE"
+                } else {
+                    "ADDITIONAL"
+                }
+                .into(),
+            },
+            CameraWifiOption::Adapter => {
+                let adapter = adapter.expect("an adapter is needed for this option");
+                let kind = if adapter.usb { "USB" } else { "BUILT-IN" };
+                SetupRow {
+                    label: "WI-FI ADAPTER",
+                    value: format!("{kind} ({})", adapter.device),
+                }
+            }
+            CameraWifiOption::Band => SetupRow {
+                label: "WI-FI BAND",
+                value: config.camera_wifi.band.label().into(),
+            },
+        }
+    }));
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::WifiBand;
+
+    #[test]
+    fn setup_shows_only_supported_wifi_choices() {
+        let mut config = Config::default();
+        let adapters = [
+            WifiAdapter {
+                device: "wlan0".into(),
+                usb: false,
+                supports_5ghz: false,
+            },
+            WifiAdapter {
+                device: "wlan1".into(),
+                usb: true,
+                supports_5ghz: true,
+            },
+        ];
+        let choices = |config: &Config, adapters: &[WifiAdapter]| {
+            setup_rows(config, adapters)
+                .into_iter()
+                .skip(BASE_SETUP_ROWS)
+                .map(|row| (row.label, row.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            choices(&config, &adapters[..1]),
+            vec![("WI-FI MODE", "ADDITIONAL".into())]
+        );
+        assert_eq!(
+            choices(&config, &adapters),
+            vec![
+                ("WI-FI MODE", "ADDITIONAL".into()),
+                ("WI-FI ADAPTER", "BUILT-IN (wlan0)".into()),
+            ]
+        );
+        assert_eq!(
+            config.camera_wifi.effective_band(&adapters[0]),
+            WifiBand::Ghz2
+        );
+        config.camera_wifi.adapter = Some(adapters[1].device.clone());
+        assert_eq!(
+            choices(&config, &adapters)[2],
+            ("WI-FI BAND", "5 GHz".into())
+        );
+        config.camera_wifi.band = WifiBand::Ghz2;
+        config.camera_wifi.exclusive = true;
+        let loaded = Config::parse(&config.to_ini());
+        assert_eq!(loaded.camera_wifi, config.camera_wifi);
+        assert_eq!(
+            choices(&loaded, &adapters)[2],
+            ("WI-FI BAND", "2.4 GHz".into())
+        );
+        assert_eq!(
+            choices(&loaded, &adapters[..1]),
+            vec![("WI-FI MODE", "EXCLUSIVE".into())]
+        );
+    }
 }
 
 pub const HELP: &str = "\

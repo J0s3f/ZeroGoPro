@@ -160,12 +160,19 @@ read() on the event node.
 
 ## Wi-Fi
 
-The worker uses NetworkManager for the primary Wi-Fi interface and for
-the camera's temporary profile. For a GoPro AP it creates a second client
-interface on the same radio with `iw` and assigns it a host route to
-`10.5.5.9`. The worker removes the profile and interface on exit. A user
-who switches the primary network manually can still restore it on exit.
-GoPro AP names are marked and sorted first in the scan results.
+The worker discovers physical Wi-Fi adapters in NetworkManager, with the
+built-in adapter first. It refreshes the list during operation so Setup can
+reflect USB adapter changes. The saved adapter is resolved by interface name,
+with the built-in adapter used when that interface is absent. Additional mode
+uses the selected adapter directly when idle or creates a second client
+on it with `iw`. Exclusive mode uses the
+selected adapter directly and restores its previous connection when the camera
+link closes. A temporary NetworkManager profile limits camera traffic to the
+host route for `10.5.5.9`. NetworkManager's adapter capabilities determine the
+effective frequency band. For an automatic connection, the worker sets the
+camera's band over BLE, looks for the SSID at the matching frequency, and
+constrains the Wi-Fi profile to that band. The worker removes the profile and
+any virtual interface when the camera link closes.
 
 ## Verification
 

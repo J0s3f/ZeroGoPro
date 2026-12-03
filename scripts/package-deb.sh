@@ -4,7 +4,7 @@
 # Build dist/zerogopro_<version>_arm64.deb from an already-built aarch64 binary.
 set -eu
 cd "$(dirname "$0")/.."
-VERSION="${VERSION:-0.1.2}"
+VERSION="${VERSION:-0.1.3}"
 ARCH="arm64"
 BIN="${BIN:-target/aarch64-unknown-linux-gnu/release/zerogopro}"
 ROOT="dist/zerogopro_${VERSION}_${ARCH}"

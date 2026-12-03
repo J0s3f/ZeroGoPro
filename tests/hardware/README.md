@@ -16,9 +16,9 @@ ZEROGOPRO_HOST=pi@cardputerzero.local sh tests/hardware/run.sh \
 ZEROGOPRO_HOST=pi@cardputerzero.local sh tests/hardware/run.sh --pair
 ```
 
-Use Ethernet SSH (`pi@cardputerzero.local` here). The Wi-Fi stage joins the camera
-AP on a second interface and verifies the primary NetworkManager connection
-before and after removing the temporary camera link.
+Use Ethernet SSH (`pi@cardputerzero.local` here). The Wi-Fi stage uses the built-in
+adapter in Additional mode and verifies the primary NetworkManager connection
+while the camera link is up and after the temporary link is removed.
 
 ## Stages
 
@@ -42,12 +42,33 @@ Options: `--skip-wifi`, `--skip-preview`, `--skip-photo`, `--pair`,
   APPLaunch uses. NetworkManager only lets `pi` create the camera AP profile
   from a local session; from a plain SSH login the Wi-Fi stage fails with
   "Insufficient privileges".
-* The camera's Wi-Fi band is forced to 2.4 GHz (setting 178) before the AP is
-  enabled; the CardPuter radio cannot see a 5 GHz AP. After a band change the
-  AP can take 30+ s to appear.
-
-* The CardPuter's radio is 2.4 GHz only. The app and this test set the
-  camera's wireless band to 2.4 GHz before enabling the AP; if that fails, use
-  USB or put the camera on the same LAN.
+* The built-in radio uses 2.4 GHz. The app sets the camera to the selected
+  adapter's effective band before starting the AP. After a band change the
+  AP can take 30 seconds or more to appear.
 * The camera can be in standby; `connect_with_retry` wakes it with
   `bluetoothctl connect` and an adapter power-cycle fallback.
+
+## USB adapter checks
+
+Select the USB adapter in **Setup -> Wi-Fi Adapter**, leave **Wi-Fi Mode** on
+**Additional**, and press `F`. Check the camera interface and the regular
+Wi-Fi over Ethernet SSH. Substitute the actual device names if needed.
+
+```sh
+/usr/sbin/iw dev wlan1 link
+/usr/sbin/iw dev wlan0 link
+ip route get 10.5.5.9
+curl --interface wlan1 -fsS http://10.5.5.9:8080/gopro/camera/state
+```
+
+For a 5 GHz test, select **5 GHz** in Setup and check that `iw` reports a
+5 GHz frequency on the camera link. For an Exclusive test, start with the
+selected USB adapter connected to another network and verify that it returns
+to that network after closing ZeroGoPro.
+
+On the Cardputer Zero with a HERO13 Black, the Realtek RTL8188CUS
+(`0bda:8176`) and RTL8192CU (`0bda:8178`) both delivered preview video using
+2.4 GHz while the built-in Wi-Fi stayed connected. Exclusive mode restored
+the previous USB connection on the RTL8188CUS. Both adapters report only
+2.4 GHz, so these hardware tests cover adapter selection and parallel Wi-Fi
+at 2.4 GHz. The 5 GHz menu and default are covered by software tests.

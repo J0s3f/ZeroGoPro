@@ -8,14 +8,15 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::app::{
-    config_path, demo_material, load_config, setup_rows, AppError, DemoState, Options,
+    camera_wifi_options, config_path, demo_material, load_config, setup_rows, AppError,
+    CameraWifiOption, DemoState, Options, BASE_SETUP_ROWS,
 };
 use crate::ble::BleStatus;
 use crate::config::{Config, PreviewSource, UiMode};
 use crate::http::HttpClient;
 use crate::model::{
-    BleDevice, CameraInfo, CameraState, LinkState, MediaItem, Presets, PrimaryAction, WifiNetwork,
-    WifiStatus, GROUP_PHOTO, GROUP_TIMELAPSE, GROUP_VIDEO,
+    BleDevice, CameraInfo, CameraState, LinkState, MediaItem, Presets, PrimaryAction, WifiAdapter,
+    WifiNetwork, WifiStatus, GROUP_PHOTO, GROUP_TIMELAPSE, GROUP_VIDEO,
 };
 use crate::platform::battery;
 use crate::platform::fb::Framebuffer;
@@ -82,6 +83,7 @@ struct App {
     presets: Presets,
     media: Vec<MediaItem>,
     wifi_status: WifiStatus,
+    wifi_adapters: Vec<WifiAdapter>,
     networks: Vec<WifiNetwork>,
 
     group_index: usize,
@@ -204,6 +206,7 @@ impl App {
             presets: Presets::default(),
             media: Vec::new(),
             wifi_status: WifiStatus::default(),
+            wifi_adapters: Vec::new(),
             networks: Vec::new(),
             group_index: 0,
             preset_index: 0,
@@ -468,6 +471,13 @@ impl App {
             }
             Event::WifiStatus(status) => {
                 self.wifi_status = status;
+                self.dirty = true;
+            }
+            Event::WifiAdapters(adapters) => {
+                self.wifi_adapters = adapters;
+                self.setup_index = self
+                    .setup_index
+                    .min(setup_rows(&self.config, &self.wifi_adapters).len() - 1);
                 self.dirty = true;
             }
             Event::WifiNetworks(networks) => {
@@ -1133,7 +1143,7 @@ impl App {
                 self.dirty = true;
             }
             Page::Setup if self.ui_mode == UiMode::Advanced => {
-                let rows = setup_rows(&self.config).len();
+                let rows = setup_rows(&self.config, &self.wifi_adapters).len();
                 let index = self.setup_index as i32 + delta;
                 self.setup_index = index.clamp(0, rows as i32 - 1) as usize;
                 self.dirty = true;
@@ -1519,7 +1529,7 @@ impl App {
                     self.set_toast("No saved Wi-Fi password".into(), false);
                 }
             }
-            _ => {}
+            _ => self.adjust_camera_wifi(1),
         }
     }
 
@@ -1549,8 +1559,33 @@ impl App {
                 self.config.restore_wifi_on_exit = !self.config.restore_wifi_on_exit;
                 self.save_config("Wi-Fi restore setting saved");
             }
-            _ => {}
+            _ => self.adjust_camera_wifi(delta),
         }
+    }
+
+    fn adjust_camera_wifi(&mut self, delta: i32) {
+        let Some(index) = self.setup_index.checked_sub(BASE_SETUP_ROWS) else {
+            return;
+        };
+        let Some(option) = camera_wifi_options(&self.config, &self.wifi_adapters).nth(index) else {
+            return;
+        };
+        match option {
+            CameraWifiOption::Mode => {
+                self.config.camera_wifi.exclusive = !self.config.camera_wifi.exclusive;
+            }
+            CameraWifiOption::Adapter => {
+                let current = self.config.camera_wifi.adapter_index(&self.wifi_adapters) as i32;
+                let next = (current + delta).rem_euclid(self.wifi_adapters.len() as i32) as usize;
+                self.config.camera_wifi.adapter =
+                    (next != 0).then(|| self.wifi_adapters[next].device.clone());
+                self.networks.clear();
+            }
+            CameraWifiOption::Band => {
+                self.config.camera_wifi.band = self.config.camera_wifi.band.toggle()
+            }
+        }
+        self.save_config("Camera Wi-Fi settings saved");
     }
 
     fn toggle_preview_source(&mut self) {
@@ -1641,7 +1676,7 @@ impl App {
         self.preset_index = self.preset_index.min(visible.saturating_sub(1));
         self.media_index = self.media_index.min(self.media.len().saturating_sub(1));
         self.wifi_index = self.wifi_index.min(self.networks.len().saturating_sub(1));
-        let setup_len = setup_rows(&self.config).len();
+        let setup_len = setup_rows(&self.config, &self.wifi_adapters).len();
         self.setup_index = self.setup_index.min(setup_len.saturating_sub(1));
     }
 
@@ -1693,7 +1728,7 @@ impl App {
             .unwrap_or_else(|| "GOPRO".into());
         let firmware = self.info.firmware.clone().unwrap_or_default();
         let active_preset_id = state.and_then(|camera| camera.preset_id);
-        let setup = setup_rows(&self.config);
+        let setup = setup_rows(&self.config, &self.wifi_adapters);
         let setup_slice: &[SetupRow] = &setup;
 
         let toast_text = self.toast.as_ref().map(|(message, _)| message.as_str());

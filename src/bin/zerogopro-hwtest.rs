@@ -20,6 +20,7 @@ mod linux {
     use serde_json::{json, Value};
     use zerogopro::api::GoProClient;
     use zerogopro::ble::{self, BleSession};
+    use zerogopro::config::CameraWifiConfig;
     use zerogopro::model::{CameraState, GROUP_PHOTO, GROUP_TIMELAPSE, GROUP_VIDEO};
     use zerogopro::platform::battery;
     use zerogopro::platform::usb;
@@ -207,13 +208,21 @@ mod linux {
         ssid: &str,
         password: &str,
     ) -> Result<String, String> {
-        // The CardPuter radio is 2.4 GHz only.
-        match session.set_wireless_band_2g() {
-            Ok(()) => pass("wifi band", "2.4 GHz"),
+        let config = CameraWifiConfig::default();
+        let adapter = manager.camera_adapter(&config)?.clone();
+        let band = config.effective_band(&adapter);
+        match session.set_wireless_band(band) {
+            Ok(()) => pass("wifi band", band.label()),
             Err(error) => println!("WARN wifi band         {error}"),
         }
         session.enable_wifi()?;
-        manager.connect_camera_ap(ssid, Some(password), &AtomicBool::new(false))?;
+        manager.connect_camera_ap(
+            &adapter,
+            &config,
+            ssid,
+            Some(password),
+            &AtomicBool::new(false),
+        )?;
         pass("wifi connect", ssid);
         Ok("http://10.5.5.9:8080".into())
     }

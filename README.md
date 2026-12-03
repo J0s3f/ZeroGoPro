@@ -29,9 +29,9 @@ combined automatically:
 * **BLE** (the default): pair once, then record, stop, switch mode and take
   photos without any network setup.
 * **BLE to Wi-Fi upgrade**: pressing `F` (preview) or opening media starts the
-  camera's access point over BLE and joins it through a second Wi-Fi interface.
-  The regular Wi-Fi stays connected. A temporary NetworkManager profile routes
-  only `10.5.5.9` to the camera and is removed with the interface on exit.
+  camera's access point over BLE. The default **Additional** mode keeps regular
+  Wi-Fi connected and uses an idle adapter or creates a second client on the
+  selected adapter. A temporary profile routes only `10.5.5.9` to the camera.
 * **USB**: plug the camera in with USB-C. Press `U` to look for it; it needs no
   pairing and no Wi-Fi.
 * **Wi-Fi only**: join the camera's AP by hand on the Wi-Fi page (`W`).
@@ -91,11 +91,11 @@ Download the arm64 `.deb` from the
 it, see below) and install it on the Cardputer Zero:
 
 ```sh
-sudo apt install ./zerogopro_0.1.2_arm64.deb
+sudo apt install ./zerogopro_0.1.3_arm64.deb
 ```
 
-`apt` pulls in `network-manager` and `bluez` and, as a recommendation,
-`ffmpeg` as a fallback for the preview.
+`apt` pulls in NetworkManager, BlueZ, `iw` and `sudo`. It recommends
+`ffmpeg` as a preview fallback.
 
 The package installs:
 
@@ -155,7 +155,20 @@ Downloads run on their own thread, so status polling and keep-alive continue.
 `Esc` cancels; the partial file is removed. Grouped media (bursts, lapses) are
 listed but cannot be downloaded as a single file.
 
-### Configuration
+### Camera Wi-Fi settings
+
+| Setup option | Availability and behavior |
+| --- | --- |
+| **Wi-Fi Mode** | Always available. **Additional** is the default and keeps existing connections. **Exclusive** switches the selected adapter to the camera and restores its previous connection when the camera link closes. |
+| **Wi-Fi Adapter** | Appears when multiple adapters are detected. The built-in adapter is the default and is used while the selected USB adapter is unplugged. |
+| **Wi-Fi Band** | Appears when the selected adapter reports 5 GHz support. Choose 5 GHz (default) or 2.4 GHz. A 2.4 GHz-only adapter uses 2.4 GHz automatically. |
+
+Settings apply to the next camera Wi-Fi connection. In **Additional** mode an
+idle USB adapter connects directly. An adapter already on another network needs
+driver support for a second Wi-Fi client. Use an idle adapter to keep the
+existing connection when the selected driver supports only one client.
+
+### Configuration file
 
 `~/.config/zerogopro/config.ini` (or `$XDG_CONFIG_HOME/zerogopro/config.ini`)
 is created on first change:
@@ -166,6 +179,8 @@ ui_mode=basic
 poll_ms=1000
 keep_alive=true
 restore_wifi_on_exit=true
+camera_wifi_exclusive=false
+camera_wifi_band=5
 wifi_ssid=GoPro 1234
 wifi_password=...
 previous_ssid=HomeNet
@@ -213,7 +228,7 @@ On Windows, use the WSL container that has `dpkg-deb`:
 wslc run --rm -v "$PWD":/src -w /src debian:trixie-slim sh scripts/package-deb.sh
 ```
 
-The result is `dist/zerogopro_0.1.2_arm64.deb`.
+The result is `dist/zerogopro_0.1.3_arm64.deb`.
 
 After changing dependencies, regenerate the bundled third-party notices with
 `python3 scripts/gen-third-party.py` (needs `cargo`).
@@ -237,7 +252,11 @@ Manual/device verification used in this repository:
 * a virtual evdev keyboard exercised V/page navigation, URL text input
   (`z/x/c/f` included), and key release handling;
 * a mock Open GoPro server exercised state polling, keep-alive, record/stop,
-  media listing, a 200 KB download to `~/Downloads/ZeroGoPro`, and preset load.
+  media listing, a 200 KB download to `~/Downloads/ZeroGoPro`, and preset load;
+* the built-in adapter and two 2.4 GHz USB adapters delivered a live preview
+  while the regular Wi-Fi remained connected in Additional mode. The USB
+  Exclusive test also confirmed restoration of the previous USB connection.
+  [Hardware test details](https://github.com/J0s3f/ZeroGoPro/blob/main/tests/hardware/README.md)
 
 ## Limits
 
