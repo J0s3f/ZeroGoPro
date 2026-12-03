@@ -160,11 +160,12 @@ read() on the event node.
 
 ## Wi-Fi
 
-NetworkManager is the source of truth. The worker detects the first
-`type=wifi` device, parses `nmcli -t` output (including `\:` escaping), and
-connects with `nmcli device wifi connect`. It records the previous SSID and
-offers optional auto-restore on exit. AP names containing `gopro`/`hero` are
-marked and sorted first.
+The worker uses NetworkManager for the primary Wi-Fi interface and for
+the camera's temporary profile. For a GoPro AP it creates a second client
+interface on the same radio with `iw` and assigns it a host route to
+`10.5.5.9`. The worker removes the profile and interface on exit. A user
+who switches the primary network manually can still restore it on exit.
+GoPro AP names are marked and sorted first in the scan results.
 
 ## Verification
 

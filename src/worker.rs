@@ -21,7 +21,7 @@ use crate::model::{
 };
 use crate::platform::lan;
 use crate::platform::usb;
-use crate::platform::wifi::WifiManager;
+use crate::platform::wifi::{is_gopro_ssid, WifiManager};
 
 const DEFAULT_CAMERA_URL: &str = "http://10.5.5.9:8080";
 
@@ -84,7 +84,6 @@ pub enum Event {
     WifiUpgraded {
         ssid: String,
         password: String,
-        previous: Option<String>,
     },
     HttpUrl(String),
     State(Box<CameraState>),
@@ -127,7 +126,10 @@ struct Worker {
     wifi: WifiManager,
     tx: Sender<Event>,
     cancel: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
+    camera_wifi_started: Arc<AtomicBool>,
     http: GoProClient,
+    configured_url: String,
     http_kind: Option<HttpKind>,
     http_connected: bool,
     usb_url: Option<String>,
@@ -150,6 +152,8 @@ pub struct WorkerHandle {
     rx: Receiver<Event>,
     join: Option<thread::JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
+    camera_wifi_started: Arc<AtomicBool>,
     pub config: Arc<Mutex<Config>>,
 }
 
@@ -159,9 +163,13 @@ impl WorkerHandle {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let camera_wifi_started = Arc::new(AtomicBool::new(false));
         let shared = config.clone();
         let event_tx2 = event_tx.clone();
         let cancel2 = cancel.clone();
+        let stopping2 = stopping.clone();
+        let camera_wifi_started2 = camera_wifi_started.clone();
         let join = thread::Builder::new()
             .name("zerogopro-camera".into())
             .spawn(move || {
@@ -174,7 +182,10 @@ impl WorkerHandle {
                     wifi: WifiManager::detect(),
                     tx: event_tx2,
                     cancel: cancel2,
+                    stopping: stopping2,
+                    camera_wifi_started: camera_wifi_started2,
                     http: make_client_from(&initial_url),
+                    configured_url: initial_url,
                     http_kind: None,
                     http_connected: false,
                     usb_url: None,
@@ -200,6 +211,8 @@ impl WorkerHandle {
             rx: event_rx,
             join,
             cancel,
+            stopping,
+            camera_wifi_started,
             config,
         }
     }
@@ -222,9 +235,11 @@ impl WorkerHandle {
     }
 
     pub fn stop(&mut self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.cancel_download();
         let _ = self.tx.send(Cmd::Shutdown);
         if let Some(join) = self.join.take() {
-            if join.is_finished() {
+            if self.camera_wifi_started.load(Ordering::SeqCst) || join.is_finished() {
                 let _ = join.join();
             }
         }
@@ -233,12 +248,7 @@ impl WorkerHandle {
 
 impl Drop for WorkerHandle {
     fn drop(&mut self) {
-        let _ = self.tx.send(Cmd::Shutdown);
-        if let Some(join) = self.join.take() {
-            if join.is_finished() {
-                let _ = join.join();
-            }
-        }
+        self.stop();
     }
 }
 
@@ -286,23 +296,21 @@ impl Worker {
     }
 
     fn run(&mut self, rx: Receiver<Cmd>) {
-        loop {
+        'worker: while !self.stopping.load(Ordering::Relaxed) {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(Cmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Ok(command) => self.handle(command),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             while let Ok(command) = rx.try_recv() {
-                if matches!(command, Cmd::Shutdown) {
-                    if let Some(ble) = self.ble.take() {
-                        ble.disconnect();
-                    }
-                    return;
+                if matches!(command, Cmd::Shutdown) || self.stopping.load(Ordering::Relaxed) {
+                    break 'worker;
                 }
                 self.handle(command);
             }
             self.tick();
         }
+        self.wifi.disconnect_camera_ap();
         if let Some(ble) = self.ble.take() {
             ble.disconnect();
         }
@@ -310,18 +318,22 @@ impl Worker {
 
     fn tick(&mut self) {
         let cfg = self.cfg();
-        if self.http_kind != Some(HttpKind::Usb) && !self.http.same_endpoint(&cfg.camera_url) {
-            self.http = make_client_from(&cfg.camera_url);
-            self.http_connected = false;
-            self.http_kind = None;
-            self.presets_loaded = false;
-            if self.http.ping().is_ok() {
-                self.http_kind = Some(HttpKind::Wifi);
-                self.http_connected = true;
-                self.emit_link();
-                self.poll_http();
-            } else {
-                self.emit_link();
+        if self.http_kind != Some(HttpKind::Usb) && self.configured_url != cfg.camera_url {
+            self.configured_url.clone_from(&cfg.camera_url);
+            if !self.http.same_endpoint(&cfg.camera_url) {
+                self.wifi.disconnect_camera_ap();
+                self.http = make_client_from(&cfg.camera_url);
+                self.http_connected = false;
+                self.http_kind = None;
+                self.presets_loaded = false;
+                if self.http.ping().is_ok() {
+                    self.http_kind = Some(HttpKind::Wifi);
+                    self.http_connected = true;
+                    self.emit_link();
+                    self.poll_http();
+                } else {
+                    self.emit_link();
+                }
             }
         }
         let http_active = self.http_kind.is_some();
@@ -560,8 +572,14 @@ impl Worker {
                 open,
                 remember,
             } => {
-                let previous = self.wifi.status().current;
-                match self.wifi.connect(ssid, Some(password), open) {
+                let camera = is_gopro_ssid(ssid);
+                let previous = (!camera).then(|| self.wifi.status().current).flatten();
+                let result = if camera {
+                    self.connect_camera_ap(ssid, (!open).then_some(password.as_str()))
+                } else {
+                    self.wifi.connect(ssid, Some(password), open)
+                };
+                match result {
                     Ok(()) => {
                         let _ = self.tx.send(Event::WifiStatus(self.wifi.status()));
                         let _ = self.tx.send(Event::WifiConnected {
@@ -573,7 +591,7 @@ impl Worker {
                             },
                             previous,
                         });
-                        self.use_wifi_camera(false);
+                        self.use_wifi_camera(camera);
                     }
                     Err(error) => {
                         let _ = self.tx.send(Event::Error(format!("Wi-Fi: {error}")));
@@ -858,36 +876,46 @@ impl Worker {
         if let Err(error) = ble.set_wireless_band_2g() {
             trace(|| format!("wireless band: {error}"));
         }
+        if self.stopping.load(Ordering::Relaxed) {
+            return;
+        }
         let _ = ble.enable_wifi();
         let _ = self.tx.send(Event::Toast(format!(
-            "Switching to Wi-Fi {}",
+            "Joining camera Wi-Fi {}",
             credentials.ssid
         )));
-        let previous = self.wifi.status().current;
-        match self
-            .wifi
-            .connect_camera_ap(&credentials.ssid, &credentials.password)
-        {
+        match self.connect_camera_ap(&credentials.ssid, Some(&credentials.password)) {
             Ok(()) => {
                 let _ = self.tx.send(Event::WifiStatus(self.wifi.status()));
                 let _ = self.tx.send(Event::WifiUpgraded {
-                    ssid: credentials.ssid.clone(),
-                    password: credentials.password.clone(),
-                    previous,
+                    ssid: credentials.ssid,
+                    password: credentials.password,
                 });
                 self.use_wifi_camera(true);
-                let _ = self.tx.send(Event::Toast("Wi-Fi camera link ready".into()));
+                if self.http_connected {
+                    let _ = self.tx.send(Event::Toast("Wi-Fi camera link ready".into()));
+                }
             }
             Err(error) => {
                 let message = if error.contains("No network with SSID") {
                     "Camera Wi-Fi AP not found (set to 2.4 GHz). Retry with F, or use USB (U)."
                         .to_string()
                 } else {
-                    format!("Wi-Fi switch failed: {error}")
+                    format!("Camera Wi-Fi failed: {error}")
                 };
                 let _ = self.tx.send(Event::Error(message));
             }
         }
+    }
+
+    fn connect_camera_ap(&mut self, ssid: &str, password: Option<&str>) -> Result<(), String> {
+        // Pair this with stop(): if shutdown does not wait for this worker,
+        // this check prevents the worker from creating the interface afterward.
+        self.camera_wifi_started.store(true, Ordering::SeqCst);
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err("Wi-Fi connection cancelled".into());
+        }
+        self.wifi.connect_camera_ap(ssid, password, &self.stopping)
     }
 
     fn use_wifi_camera(&mut self, prefer_default: bool) {
@@ -902,15 +930,16 @@ impl Worker {
         self.http_connected = false;
         self.presets_loaded = false;
         self.wait_for_http();
-        if self.http_connected {
-            self.emit_link();
+        if !self.http_connected && prefer_default {
+            self.wifi.disconnect_camera_ap();
         }
     }
 
     fn wait_for_http(&mut self) {
         let deadline = Instant::now() + Duration::from_secs(20);
-        while Instant::now() < deadline {
+        while Instant::now() < deadline && !self.stopping.load(Ordering::Relaxed) {
             if self.http.ping().is_ok() {
+                let _ = self.tx.send(Event::HttpUrl(self.http.base_url()));
                 self.http_connected = true;
                 self.emit_link();
                 self.poll_http();

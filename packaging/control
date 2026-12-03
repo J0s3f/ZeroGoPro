@@ -6,7 +6,7 @@ Architecture: arm64
 Installed-Size: 0
 Maintainer: Josef H.B. Schneider <git@netpage.dk>
 Homepage: https://github.com/J0s3f/ZeroGoPro
-Depends: libc6 (>= 2.34), network-manager, bluez
+Depends: libc6 (>= 2.34), network-manager, bluez, iw, sudo
 Recommends: ffmpeg
 Description: Keyboard-driven GoPro remote for the Cardputer Zero
  Start and stop recording, take photos, switch modes, watch a live

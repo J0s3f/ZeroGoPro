@@ -14,6 +14,7 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::sync::atomic::AtomicBool;
     use std::time::{Duration, Instant};
 
     use serde_json::{json, Value};
@@ -22,7 +23,7 @@ mod linux {
     use zerogopro::model::{CameraState, GROUP_PHOTO, GROUP_TIMELAPSE, GROUP_VIDEO};
     use zerogopro::platform::battery;
     use zerogopro::platform::usb;
-    use zerogopro::platform::wifi::{forget_connection, WifiManager};
+    use zerogopro::platform::wifi::WifiManager;
     use zerogopro::preview::PreviewSession;
 
     pub fn run() -> Result<(), String> {
@@ -173,23 +174,21 @@ mod linux {
             return Ok(());
         }
 
-        let previous = WifiManager::detect().status().current;
-        match wifi_ap_stage(&session, &wifi.ssid, &wifi.password) {
+        let mut manager = WifiManager::detect();
+        let previous = manager.status().current;
+        match wifi_ap_stage(&session, &mut manager, &wifi.ssid, &wifi.password) {
             Ok(camera_url) => {
-                let result = test_http(&camera_url, skip_preview);
-                forget_connection(&wifi.ssid);
-                if let Some(previous) = previous {
-                    let manager = WifiManager::detect();
-                    let _ = manager.restore(&previous);
-                    println!("PASS wifi restore  {previous}");
+                if manager.status().current != previous {
+                    return Err("primary Wi-Fi changed during the camera connection".into());
                 }
-                result?;
+                test_http(&camera_url, skip_preview)?;
+                manager.disconnect_camera_ap();
+                if manager.status().current != previous {
+                    return Err("primary Wi-Fi changed after camera disconnect".into());
+                }
+                pass("primary Wi-Fi", &format!("preserved {previous:?}"));
             }
             Err(error) => {
-                if let Some(previous) = previous {
-                    let manager = WifiManager::detect();
-                    let _ = manager.restore(&previous);
-                }
                 if usb_url.is_some() {
                     println!("SKIP wifi ap           {error} (USB already tested)");
                 } else {
@@ -202,31 +201,19 @@ mod linux {
         Ok(())
     }
 
-    fn wifi_ap_stage(session: &BleSession, ssid: &str, password: &str) -> Result<String, String> {
+    fn wifi_ap_stage(
+        session: &BleSession,
+        manager: &mut WifiManager,
+        ssid: &str,
+        password: &str,
+    ) -> Result<String, String> {
         // The CardPuter radio is 2.4 GHz only.
         match session.set_wireless_band_2g() {
             Ok(()) => pass("wifi band", "2.4 GHz"),
             Err(error) => println!("WARN wifi band         {error}"),
         }
         session.enable_wifi()?;
-        let manager = WifiManager::detect();
-        let deadline = Instant::now() + Duration::from_secs(45);
-        let mut seen = false;
-        while Instant::now() < deadline {
-            std::thread::sleep(Duration::from_secs(3));
-            if let Ok(networks) = manager.scan() {
-                if networks.iter().any(|network| network.ssid == ssid) {
-                    seen = true;
-                    break;
-                }
-                let names: Vec<_> = networks.iter().map(|n| n.ssid.as_str()).collect();
-                println!("  scan: {}", names.join(", "));
-            }
-        }
-        if !seen {
-            return Err(format!("camera AP '{ssid}' did not appear in Wi-Fi scan"));
-        }
-        manager.connect_camera_ap(ssid, password)?;
+        manager.connect_camera_ap(ssid, Some(password), &AtomicBool::new(false))?;
         pass("wifi connect", ssid);
         Ok("http://10.5.5.9:8080".into())
     }

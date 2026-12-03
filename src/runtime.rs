@@ -20,7 +20,7 @@ use crate::model::{
 use crate::platform::battery;
 use crate::platform::fb::Framebuffer;
 use crate::platform::input::Keyboard;
-use crate::platform::wifi::{forget_connection, restore_detached};
+use crate::platform::wifi::restore_detached;
 use crate::preview::PreviewSession;
 use crate::ui::{render, Canvas, DialogView, DownloadView, Page, SetupRow, View, HEIGHT, WIDTH};
 use crate::worker::{Cmd, Event, WorkerHandle};
@@ -74,8 +74,8 @@ struct App {
     camera: Option<CameraState>,
     /// Mode change sent to the camera and not yet confirmed by its status.
     pending_group: Option<(i64, Instant)>,
-    /// Camera AP profile created by the BLE -> Wi-Fi upgrade, removed on exit.
-    upgraded_ap: Option<String>,
+    /// Network to restore after a manual switch on the primary interface.
+    previous_wifi: Option<String>,
     /// Optimistic record state while the camera status catches up.
     shutter_guard: Option<(bool, Instant)>,
     info: CameraInfo,
@@ -198,7 +198,7 @@ impl App {
             last_battery_poll: Instant::now() - Duration::from_secs(60),
             camera: None,
             pending_group: None,
-            upgraded_ap: None,
+            previous_wifi: None,
             shutter_guard: None,
             info: CameraInfo::default(),
             presets: Presets::default(),
@@ -310,16 +310,13 @@ impl App {
                 worker.cancel_download();
             }
         }
-        if self.config.restore_wifi_on_exit {
-            if let Some(ssid) = self.upgraded_ap.take() {
-                forget_connection(&ssid);
-            }
-            if let Some(ssid) = self.config.previous_ssid.clone() {
-                restore_detached(&ssid);
-            }
-        }
         if let Some(worker) = &mut self.worker {
             worker.stop();
+        }
+        if self.config.restore_wifi_on_exit {
+            if let Some(ssid) = self.previous_wifi.take() {
+                restore_detached(&ssid);
+            }
         }
     }
 
@@ -342,9 +339,8 @@ impl App {
                 state.group, state.encoding, state.busy, state.encoding_seconds
             ),
             // Never log credentials.
-            Event::WifiUpgraded { ssid, previous, .. } => {
-                format!("event WifiUpgraded ssid={ssid} previous={previous:?}")
-            }
+            Event::WifiUpgraded { ssid, .. } => format!("event WifiUpgraded ssid={ssid}"),
+            Event::WifiConnected { ssid, .. } => format!("event WifiConnected ssid={ssid}"),
             other => format!("event {other:?}"),
         });
         match event {
@@ -419,19 +415,9 @@ impl App {
                 self.connected = self.link.any();
                 self.dirty = true;
             }
-            Event::WifiUpgraded {
-                ssid,
-                password,
-                previous,
-            } => {
-                if let Some(previous) = previous {
-                    if previous != ssid {
-                        self.config.previous_ssid = Some(previous);
-                    }
-                }
+            Event::WifiUpgraded { ssid, password } => {
                 self.config.remember_wifi(&ssid, Some(&password));
                 self.save_config_no_toast();
-                self.upgraded_ap = Some(ssid.clone());
                 self.set_toast(format!("Wi-Fi link: {ssid}"), false);
                 self.busy = None;
                 self.dirty = true;
@@ -497,6 +483,7 @@ impl App {
             } => {
                 if let Some(previous) = previous {
                     if previous != ssid {
+                        self.previous_wifi = Some(previous.clone());
                         self.config.previous_ssid = Some(previous);
                     }
                 }
@@ -808,7 +795,7 @@ impl App {
                     return;
                 }
                 self.pending_preview = true;
-                self.busy = Some("Switching to Wi-Fi".into());
+                self.busy = Some("Joining camera Wi-Fi".into());
                 if let Some(worker) = &self.worker {
                     worker.send(Cmd::BleUpgradeWifi);
                 }

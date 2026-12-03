@@ -16,9 +16,9 @@ ZEROGOPRO_HOST=pi@cardputerzero.local sh tests/hardware/run.sh \
 ZEROGOPRO_HOST=pi@cardputerzero.local sh tests/hardware/run.sh --pair
 ```
 
-Use Ethernet SSH (`pi@cardputerzero.local` here). The Wi-Fi stage may join the camera
-AP and must not be able to cut the test session. The runner restores the
-previous NetworkManager connection.
+Use Ethernet SSH (`pi@cardputerzero.local` here). The Wi-Fi stage joins the camera
+AP on a second interface and verifies the primary NetworkManager connection
+before and after removing the temporary camera link.
 
 ## Stages
 

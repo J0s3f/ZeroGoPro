@@ -28,12 +28,10 @@ combined automatically:
 
 * **BLE** (the default): pair once, then record, stop, switch mode and take
   photos without any network setup.
-* **BLE to Wi-Fi upgrade**: pressing `F` (preview) or opening media asks the
-  camera over BLE to start its access point, joins it (about 3 s) and restores
-  your previous network on exit. The camera AP is joined with a static
-  `10.5.5.200` address because the camera's DHCP server can take 40 s to
-  answer; that profile never becomes the default route, never autoconnects and
-  is deleted when the app exits.
+* **BLE to Wi-Fi upgrade**: pressing `F` (preview) or opening media starts the
+  camera's access point over BLE and joins it through a second Wi-Fi interface.
+  The regular Wi-Fi stays connected. A temporary NetworkManager profile routes
+  only `10.5.5.9` to the camera and is removed with the interface on exit.
 * **USB**: plug the camera in with USB-C. Press `U` to look for it; it needs no
   pairing and no Wi-Fi.
 * **Wi-Fi only**: join the camera's AP by hand on the Wi-Fi page (`W`).
@@ -74,6 +72,8 @@ accepted as arrows for one-handed use.
 ## Requirements
 
 * Cardputer Zero (CM0, Debian 13, aarch64) with NetworkManager.
+  Camera Wi-Fi uses `iw` and the Cardputer image's non-interactive `sudo`
+  access to create and remove the second interface.
 * A GoPro with the Open GoPro API. Developed and tested on a **HERO13 Black**;
   HERO9 Black and newer should work, and older models fall back to the legacy
   shutter/status endpoints (untested).
@@ -131,7 +131,8 @@ use it like any other link. No pairing is needed.
 1. Enable the camera's Wi-Fi access point.
 2. Open `W` (Wi-Fi) -> `R` (scan), select the `GoPro ...` network, press
    `Enter`, and type the password shown by the camera.
-3. ZeroGoPro joins the AP and probes `http://10.5.5.9:8080`.
+3. ZeroGoPro joins the AP through its camera interface and probes
+   `http://10.5.5.9:8080`.
 
 If the camera is reachable at another address (e.g. it joined your home
 network), set it under **Setup -> Camera URL** or at launch:
