@@ -344,11 +344,7 @@ impl CameraWifi {
             "type",
             "managed",
         ])
-        .map_err(|error| {
-            format!(
-                "{parent} needs a second Wi-Fi client. Try EXCLUSIVE or another adapter. {error}"
-            )
-        })?;
+        .map_err(|error| format!("{error}. Try EXCLUSIVE or another adapter"))?;
         let camera = Self {
             device: CAMERA_DEVICE.into(),
             virtual_device,
@@ -703,14 +699,14 @@ fn run_nmcli(args: &[&str], timeout: Duration) -> Result<String, String> {
 }
 
 fn run_iw(args: &[&str]) -> Result<(), String> {
-    // Keep the command path and arguments within the package's sudoers rule.
+    // Keep the command path and arguments within the Wi-Fi setup rule.
     let mut command = Command::new("/usr/bin/sudo");
     command.args(["-n", "/usr/sbin/iw"]).args(args);
     run_command(&mut command, Duration::from_secs(5), None)
         .map(|_| ())
         .map_err(|error| {
             if error.contains("a password is required") {
-                "Camera Wi-Fi permission missing. Install the ZeroGoPro package and use the Cardputer's netdev account.".into()
+                "Run sudo zerogopro-wifi-setup in Terminal".into()
             } else {
                 format!("Cannot configure secondary Wi-Fi with iw: {error}")
             }

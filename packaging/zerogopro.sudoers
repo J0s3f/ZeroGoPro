@@ -1,3 +1,0 @@
-# Allow the Cardputer's network users to manage only ZeroGoPro's client interface.
-%netdev ALL=(root) NOPASSWD: /usr/sbin/iw ^dev [a-zA-Z0-9][-a-zA-Z0-9_.]* interface add zerogopro-wifi type managed$, \
-    /usr/sbin/iw dev zerogopro-wifi del

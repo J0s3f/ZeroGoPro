@@ -19,6 +19,8 @@ ZEROGOPRO_HOST=pi@cardputerzero.local sh tests/hardware/run.sh --pair
 Use Ethernet SSH (`pi@cardputerzero.local` here). The Wi-Fi stage uses the built-in
 adapter in Additional mode and verifies the primary NetworkManager connection
 while the camera link is up and after the temporary link is removed.
+To test on a device with standard sudo permissions, install the package and
+run `sudo zerogopro-wifi-setup` once before starting the hardware test.
 
 ## Stages
 
@@ -76,6 +78,8 @@ reported AP mode active on that band. Software tests cover the band menu,
 regional fallback and cases with no shared band.
 
 The built-in Additional mode was also tested with password-protected
-administrative commands and only the packaged `netdev` rule available to
-ZeroGoPro. The app delivered preview frames, kept the primary Wi-Fi link up,
-and removed its virtual interface on exit.
+administrative commands and only the ZeroGoPro `netdev` rule available.
+The app delivered preview frames, kept the primary Wi-Fi link up, and
+removed its virtual interface on exit. The separate setup command was tested
+in an isolated sudo configuration for installation, repeated runs, removal,
+and preservation of a rule an administrator had edited.

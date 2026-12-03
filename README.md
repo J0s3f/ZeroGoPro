@@ -71,9 +71,8 @@ accepted as arrows for one-handed use.
 
 ## Requirements
 
-* Cardputer Zero (CM0, Debian 13, aarch64) with NetworkManager. Install the
-  `.deb` to enable creation of the second interface from APPLaunch on a
-  system with password-protected `sudo`.
+* Cardputer Zero (CM0, Debian 13, aarch64) with NetworkManager. The optional
+  Wi-Fi setup command enables a second client on the same radio.
 * A GoPro with the Open GoPro API. Developed and tested on a **HERO13 Black**;
   HERO9 Black and newer should work, and older models fall back to the legacy
   shutter/status endpoints (untested).
@@ -91,25 +90,20 @@ Download the arm64 `.deb` from the
 it, see below) and install it on the Cardputer Zero:
 
 ```sh
-sudo apt install ./zerogopro_0.1.4_arm64.deb
+sudo apt install ./zerogopro_0.1.5_arm64.deb
 ```
 
 `apt` pulls in NetworkManager, BlueZ, `iw` and `sudo`. It recommends
 `ffmpeg` as a preview fallback.
 
-The package installs a rule for members of `netdev` that permits only
-creating and deleting the dedicated `zerogopro-wifi` client interface
-without a password. Other `sudo` commands follow the system's existing
-password rules.
-
 The package installs:
 
 ```text
 /usr/bin/zerogopro
+/usr/bin/zerogopro-wifi-setup
 /usr/share/APPLaunch/applications/zerogopro.desktop
 /usr/share/APPLaunch/share/images/zerogopro.png
 /usr/share/doc/zerogopro/README.md
-/etc/sudoers.d/zerogopro
 ```
 
 Open **ZeroGoPro** from APPLaunch. If APPLaunch caches its app list, restart it:
@@ -117,6 +111,27 @@ Open **ZeroGoPro** from APPLaunch. If APPLaunch caches its app list, restart it:
 ```sh
 systemctl --user restart APPLaunch.service
 ```
+
+### Enable a second Wi-Fi client on the same radio
+
+To keep a Wi-Fi connection active while using the same radio for the GoPro,
+run this command once from Terminal or over SSH after installing ZeroGoPro:
+
+```sh
+sudo zerogopro-wifi-setup
+```
+
+The command asks for administrator authorization under the device's existing
+sudo settings. It allows users in `netdev` to create and delete only the
+dedicated `zerogopro-wifi` interface from APPLaunch. An idle Wi-Fi adapter,
+Exclusive mode, USB-C and Bluetooth work without this setup.
+
+To revoke the permission, run `sudo zerogopro-wifi-setup --remove` before
+uninstalling the app.
+
+The same ARM64 package can be submitted to the CardputerZero Store. Its
+installation places the setup command under `/usr/bin` and leaves the
+system's sudo policy to the administrator.
 
 ## First run
 
@@ -239,7 +254,7 @@ On Windows, use the WSL container that has `dpkg-deb`:
 wslc run --rm -v "$PWD":/src -w /src debian:trixie-slim sh scripts/package-deb.sh
 ```
 
-The result is `dist/zerogopro_0.1.4_arm64.deb`.
+The result is `dist/zerogopro_0.1.5_arm64.deb`.
 
 After changing dependencies, regenerate the bundled third-party notices with
 `python3 scripts/gen-third-party.py` (needs `cargo`).

@@ -165,14 +165,16 @@ built-in adapter first. It refreshes the list during operation so Setup can
 reflect USB adapter changes. The saved adapter is resolved by interface name,
 with the built-in adapter used when that interface is absent. Additional mode
 uses the selected adapter directly when idle or creates a second client
-on it with `iw`. The package grants `netdev` users permission for exactly
-the add and delete commands for `zerogopro-wifi`. APPLaunch runs the app as
-the regular user and ordinary administrative commands retain their existing
-authentication. Exclusive mode uses the
-selected adapter directly and restores its previous connection when the camera
-link closes. A temporary NetworkManager profile limits camera traffic to the
-host route for `10.5.5.9`. NetworkManager's adapter capabilities determine the
-adapter's supported bands. For an automatic connection, the worker queries
+on it with `iw`. An administrator can run the packaged
+`zerogopro-wifi-setup` command to grant `netdev` users permission for exactly
+the add and delete commands for `zerogopro-wifi`. The Store package installs
+the command as a regular executable and applies the rule only when an
+administrator runs it. APPLaunch runs the app as the regular user.
+Exclusive mode uses the selected adapter directly and restores its previous
+connection when the camera link closes. A temporary NetworkManager profile
+limits camera traffic to the host route for `10.5.5.9`. NetworkManager's
+capability flags report the adapter's supported bands. For an automatic
+connection, the worker queries
 the camera's available bands over BLE and chooses a shared band, giving
 priority to the configured preference. With no shared band, it warns and
 stops before enabling the AP. Otherwise it sets the camera's band, scans for

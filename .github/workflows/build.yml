@@ -100,7 +100,11 @@ jobs:
         run: |
           dpkg-deb -f dist/*.deb Package Version Architecture Maintainer Depends Recommends
           dpkg-deb -c dist/*.deb | grep -E "usr/bin/zerogopro|zerogopro.desktop|zerogopro.png"
-          dpkg-deb -c dist/*.deb | grep -E '^-r--r----- +root/root .* \./etc/sudoers.d/zerogopro$'
+          dpkg-deb -c dist/*.deb | grep -E '^-rwxr-xr-x +root/root .* \./usr/bin/zerogopro-wifi-setup$'
+          if dpkg-deb -c dist/*.deb | grep -E ' \./etc/sudoers([./]|$)'; then
+            echo 'ZeroGoPro Wi-Fi setup must be run explicitly by an administrator.'
+            exit 1
+          fi
           (cd dist && sha256sum *.deb | tee SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
