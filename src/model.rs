@@ -640,6 +640,7 @@ impl MediaList {
 pub struct WifiAdapter {
     pub device: String,
     pub usb: bool,
+    pub supports_2ghz: bool,
     pub supports_5ghz: bool,
 }
 

@@ -4,7 +4,7 @@
 # Build dist/zerogopro_<version>_arm64.deb from an already-built aarch64 binary.
 set -eu
 cd "$(dirname "$0")/.."
-VERSION="${VERSION:-0.1.3}"
+VERSION="${VERSION:-0.1.4}"
 ARCH="arm64"
 BIN="${BIN:-target/aarch64-unknown-linux-gnu/release/zerogopro}"
 ROOT="dist/zerogopro_${VERSION}_${ARCH}"
@@ -19,9 +19,11 @@ mkdir -p "$ROOT/DEBIAN" \
          "$ROOT/usr/bin" \
          "$ROOT/usr/share/APPLaunch/applications" \
          "$ROOT/usr/share/APPLaunch/share/images" \
-         "$ROOT/usr/share/doc/zerogopro"
+         "$ROOT/usr/share/doc/zerogopro" \
+         "$ROOT/etc/sudoers.d"
 
 install -m 755 "$BIN" "$ROOT/usr/bin/zerogopro"
+install -m 440 packaging/zerogopro.sudoers "$ROOT/etc/sudoers.d/zerogopro"
 install -m 644 packaging/zerogopro.desktop \
     "$ROOT/usr/share/APPLaunch/applications/zerogopro.desktop"
 install -m 644 assets/images/zerogopro.png \

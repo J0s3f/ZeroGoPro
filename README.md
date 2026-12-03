@@ -71,9 +71,9 @@ accepted as arrows for one-handed use.
 
 ## Requirements
 
-* Cardputer Zero (CM0, Debian 13, aarch64) with NetworkManager.
-  Camera Wi-Fi uses `iw` and the Cardputer image's non-interactive `sudo`
-  access to create and remove the second interface.
+* Cardputer Zero (CM0, Debian 13, aarch64) with NetworkManager. Install the
+  `.deb` to enable creation of the second interface from APPLaunch on a
+  system with password-protected `sudo`.
 * A GoPro with the Open GoPro API. Developed and tested on a **HERO13 Black**;
   HERO9 Black and newer should work, and older models fall back to the legacy
   shutter/status endpoints (untested).
@@ -91,11 +91,16 @@ Download the arm64 `.deb` from the
 it, see below) and install it on the Cardputer Zero:
 
 ```sh
-sudo apt install ./zerogopro_0.1.3_arm64.deb
+sudo apt install ./zerogopro_0.1.4_arm64.deb
 ```
 
 `apt` pulls in NetworkManager, BlueZ, `iw` and `sudo`. It recommends
 `ffmpeg` as a preview fallback.
+
+The package installs a rule for members of `netdev` that permits only
+creating and deleting the dedicated `zerogopro-wifi` client interface
+without a password. Other `sudo` commands follow the system's existing
+password rules.
 
 The package installs:
 
@@ -104,6 +109,7 @@ The package installs:
 /usr/share/APPLaunch/applications/zerogopro.desktop
 /usr/share/APPLaunch/share/images/zerogopro.png
 /usr/share/doc/zerogopro/README.md
+/etc/sudoers.d/zerogopro
 ```
 
 Open **ZeroGoPro** from APPLaunch. If APPLaunch caches its app list, restart it:
@@ -161,12 +167,17 @@ listed but cannot be downloaded as a single file.
 | --- | --- |
 | **Wi-Fi Mode** | Always available. **Additional** is the default and keeps existing connections. **Exclusive** switches the selected adapter to the camera and restores its previous connection when the camera link closes. |
 | **Wi-Fi Adapter** | Appears when multiple adapters are detected. The built-in adapter is the default and is used while the selected USB adapter is unplugged. |
-| **Wi-Fi Band** | Appears when the selected adapter reports 5 GHz support. Choose 5 GHz (default) or 2.4 GHz. A 2.4 GHz-only adapter uses 2.4 GHz automatically. |
+| **Wi-Fi Band** | Appears when the selected adapter supports both bands. Choose 5 GHz (default) or 2.4 GHz. A single-band adapter uses its available band. |
 
 Settings apply to the next camera Wi-Fi connection. In **Additional** mode an
 idle USB adapter connects directly. An adapter already on another network needs
 driver support for a second Wi-Fi client. Use an idle adapter to keep the
 existing connection when the selected driver supports only one client.
+
+During an automatic upgrade, ZeroGoPro checks which bands the GoPro supports
+in its current region. It uses the other band if the preferred one is excluded
+and both devices support the alternative. If there is no shared band, the app
+shows a warning and leaves the existing network and Bluetooth link in place.
 
 ### Configuration file
 
@@ -228,7 +239,7 @@ On Windows, use the WSL container that has `dpkg-deb`:
 wslc run --rm -v "$PWD":/src -w /src debian:trixie-slim sh scripts/package-deb.sh
 ```
 
-The result is `dist/zerogopro_0.1.3_arm64.deb`.
+The result is `dist/zerogopro_0.1.4_arm64.deb`.
 
 After changing dependencies, regenerate the bundled third-party notices with
 `python3 scripts/gen-third-party.py` (needs `cargo`).

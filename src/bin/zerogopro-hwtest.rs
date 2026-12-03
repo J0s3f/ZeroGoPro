@@ -210,15 +210,13 @@ mod linux {
     ) -> Result<String, String> {
         let config = CameraWifiConfig::default();
         let adapter = manager.camera_adapter(&config)?.clone();
-        let band = config.effective_band(&adapter);
-        match session.set_wireless_band(band) {
-            Ok(()) => pass("wifi band", band.label()),
-            Err(error) => println!("WARN wifi band         {error}"),
-        }
+        let band = session.configure_wireless_band(&config, &adapter)?;
+        pass("wifi band", band.label());
         session.enable_wifi()?;
         manager.connect_camera_ap(
             &adapter,
             &config,
+            band,
             ssid,
             Some(password),
             &AtomicBool::new(false),

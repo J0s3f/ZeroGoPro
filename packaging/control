@@ -1,12 +1,12 @@
 Package: zerogopro
-Version: 0.1.3
+Version: 0.1.4
 Section: utils
 Priority: optional
 Architecture: arm64
 Installed-Size: 0
 Maintainer: Josef H.B. Schneider <git@netpage.dk>
 Homepage: https://github.com/J0s3f/ZeroGoPro
-Depends: libc6 (>= 2.34), network-manager, bluez, iw, sudo
+Depends: libc6 (>= 2.34), network-manager, bluez, iw, sudo (>= 1.9.10)
 Recommends: ffmpeg
 Description: Keyboard-driven GoPro remote for the Cardputer Zero
  Start and stop recording, take photos, switch modes, watch a live

@@ -129,12 +129,19 @@ impl CameraWifiConfig {
             .unwrap_or(0)
     }
 
-    pub fn effective_band(&self, adapter: &WifiAdapter) -> WifiBand {
-        if adapter.supports_5ghz {
-            self.band
-        } else {
-            WifiBand::Ghz2
-        }
+    pub fn common_bands(
+        &self,
+        adapter: &WifiAdapter,
+        camera_bands: Option<&[WifiBand]>,
+    ) -> Vec<WifiBand> {
+        [self.band, self.band.toggle()]
+            .into_iter()
+            .filter(|band| match band {
+                WifiBand::Ghz2 => adapter.supports_2ghz,
+                WifiBand::Ghz5 => adapter.supports_5ghz,
+            })
+            .filter(|band| camera_bands.map_or(true, |available| available.contains(band)))
+            .collect()
     }
 }
 
@@ -412,6 +419,40 @@ fn home_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_wifi_bands_fall_back_only_to_a_shared_band() {
+        let mut adapter = WifiAdapter {
+            device: "wlan1".into(),
+            usb: true,
+            supports_2ghz: true,
+            supports_5ghz: true,
+        };
+        let mut config = CameraWifiConfig::default();
+        assert_eq!(
+            config.common_bands(&adapter, Some(&[WifiBand::Ghz2, WifiBand::Ghz5])),
+            [WifiBand::Ghz5, WifiBand::Ghz2]
+        );
+        assert_eq!(
+            config.common_bands(&adapter, Some(&[WifiBand::Ghz2])),
+            [WifiBand::Ghz2]
+        );
+        config.band = WifiBand::Ghz2;
+        assert_eq!(
+            config.common_bands(&adapter, Some(&[WifiBand::Ghz5])),
+            [WifiBand::Ghz5]
+        );
+        adapter.supports_5ghz = false;
+        assert!(config
+            .common_bands(&adapter, Some(&[WifiBand::Ghz5]))
+            .is_empty());
+        adapter.supports_2ghz = false;
+        adapter.supports_5ghz = true;
+        assert!(config
+            .common_bands(&adapter, Some(&[WifiBand::Ghz2]))
+            .is_empty());
+        assert_eq!(config.common_bands(&adapter, None), [WifiBand::Ghz5]);
+    }
 
     #[test]
     fn parses_comments_and_values() {

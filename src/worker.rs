@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::api::GoProClient;
 use crate::ble::{self, BleDevice, BleSession, BleStatus};
-use crate::config::{CameraWifiConfig, Config};
+use crate::config::{CameraWifiConfig, Config, WifiBand};
 use crate::model::{
     CameraInfo, CameraState, LinkState, MediaItem, MediaList, Presets, WifiAdapter, WifiNetwork,
     WifiStatus,
@@ -605,9 +605,15 @@ impl Worker {
                         .camera_adapter(&config)
                         .cloned()
                         .and_then(|adapter| {
+                            let band = config
+                                .common_bands(&adapter, None)
+                                .into_iter()
+                                .next()
+                                .ok_or("Adapter has no usable Wi-Fi band")?;
                             self.connect_camera_ap(
                                 &adapter,
                                 &config,
+                                band,
                                 ssid,
                                 (!open).then_some(password.as_str()),
                             )
@@ -915,11 +921,13 @@ impl Worker {
                 return;
             }
         };
-        let band = config.effective_band(&adapter);
-        // A camera already on the requested band may refuse the write while busy.
-        if let Err(error) = ble.set_wireless_band(band) {
-            trace(|| format!("wireless band: {error}"));
-        }
+        let band = match ble.configure_wireless_band(&config, &adapter) {
+            Ok(band) => band,
+            Err(warning) => {
+                let _ = self.tx.send(Event::Error(warning));
+                return;
+            }
+        };
         if self.stopping.load(Ordering::Relaxed) {
             return;
         }
@@ -932,6 +940,7 @@ impl Worker {
         match self.connect_camera_ap(
             &adapter,
             &config,
+            band,
             &credentials.ssid,
             Some(&credentials.password),
         ) {
@@ -968,6 +977,7 @@ impl Worker {
         &mut self,
         adapter: &WifiAdapter,
         config: &CameraWifiConfig,
+        band: WifiBand,
         ssid: &str,
         password: Option<&str>,
     ) -> Result<(), String> {
@@ -979,7 +989,7 @@ impl Worker {
         }
         self.camera_wifi_config.clone_from(config);
         self.wifi
-            .connect_camera_ap(adapter, config, ssid, password, &self.stopping)
+            .connect_camera_ap(adapter, config, band, ssid, password, &self.stopping)
     }
 
     fn use_wifi_camera(&mut self, prefer_default: bool) {

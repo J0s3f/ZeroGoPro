@@ -39,7 +39,7 @@ impl WifiManager {
             &[
                 "-t",
                 "-f",
-                "GENERAL.DEVICE,GENERAL.TYPE,WIFI-PROPERTIES.5GHZ",
+                "GENERAL.DEVICE,GENERAL.TYPE,WIFI-PROPERTIES.2GHZ,WIFI-PROPERTIES.5GHZ",
                 "device",
                 "show",
             ],
@@ -168,6 +168,7 @@ impl WifiManager {
         &mut self,
         adapter: &WifiAdapter,
         config: &CameraWifiConfig,
+        band: WifiBand,
         ssid: &str,
         password: Option<&str>,
         stopping: &AtomicBool,
@@ -177,7 +178,7 @@ impl WifiManager {
         }
         self.disconnect_camera_ap();
         let mut camera = CameraWifi::create(&adapter.device, config.exclusive, stopping)?;
-        camera.join(ssid, password, config.effective_band(adapter), stopping)?;
+        camera.join(ssid, password, band, stopping)?;
         self.camera = Some(camera);
         Ok(())
     }
@@ -226,6 +227,7 @@ fn parse_adapters(output: &str, is_usb: impl Fn(&str) -> bool) -> Vec<WifiAdapte
             Some(WifiAdapter {
                 device: device.into(),
                 usb: is_usb(device),
+                supports_2ghz: property("WIFI-PROPERTIES.2GHZ") == Some("yes"),
                 supports_5ghz: property("WIFI-PROPERTIES.5GHZ") == Some("yes"),
             })
         })
@@ -701,11 +703,18 @@ fn run_nmcli(args: &[&str], timeout: Duration) -> Result<String, String> {
 }
 
 fn run_iw(args: &[&str]) -> Result<(), String> {
-    let mut command = Command::new("sudo");
-    command.args(["-n", "iw"]).args(args);
+    // Keep the command path and arguments within the package's sudoers rule.
+    let mut command = Command::new("/usr/bin/sudo");
+    command.args(["-n", "/usr/sbin/iw"]).args(args);
     run_command(&mut command, Duration::from_secs(5), None)
         .map(|_| ())
-        .map_err(|error| format!("Cannot configure secondary Wi-Fi with iw: {error}"))
+        .map_err(|error| {
+            if error.contains("a password is required") {
+                "Camera Wi-Fi permission missing. Install the ZeroGoPro package and use the Cardputer's netdev account.".into()
+            } else {
+                format!("Cannot configure secondary Wi-Fi with iw: {error}")
+            }
+        })
 }
 
 fn run_command(
@@ -771,21 +780,23 @@ mod tests {
 
     #[test]
     fn lists_physical_adapters_with_the_built_in_radio_first() {
-        let output = "GENERAL.DEVICE:wlan1\nGENERAL.TYPE:wifi\nWIFI-PROPERTIES.5GHZ:yes\n\n\
+        let output = "GENERAL.DEVICE:wlan1\nGENERAL.TYPE:wifi\nWIFI-PROPERTIES.2GHZ:no\nWIFI-PROPERTIES.5GHZ:yes\n\n\
                       GENERAL.DEVICE:zerogopro-wifi\nGENERAL.TYPE:wifi\nWIFI-PROPERTIES.5GHZ:no\n\n\
                       GENERAL.DEVICE:p2p-dev-wlan0\nGENERAL.TYPE:wifi-p2p\n\n\
-                      GENERAL.DEVICE:wlan0\nGENERAL.TYPE:wifi\nWIFI-PROPERTIES.5GHZ:no\n";
+                      GENERAL.DEVICE:wlan0\nGENERAL.TYPE:wifi\nWIFI-PROPERTIES.2GHZ:yes\nWIFI-PROPERTIES.5GHZ:no\n";
         assert_eq!(
             parse_adapters(output, |name| name == "wlan1"),
             vec![
                 WifiAdapter {
                     device: "wlan0".into(),
                     usb: false,
+                    supports_2ghz: true,
                     supports_5ghz: false
                 },
                 WifiAdapter {
                     device: "wlan1".into(),
                     usb: true,
+                    supports_2ghz: false,
                     supports_5ghz: true
                 },
             ],

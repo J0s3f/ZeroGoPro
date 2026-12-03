@@ -43,8 +43,8 @@ Options: `--skip-wifi`, `--skip-preview`, `--skip-photo`, `--pair`,
   from a local session; from a plain SSH login the Wi-Fi stage fails with
   "Insufficient privileges".
 * The built-in radio uses 2.4 GHz. The app sets the camera to the selected
-  adapter's effective band before starting the AP. After a band change the
-  AP can take 30 seconds or more to appear.
+  shared band before starting the AP. After a band change the AP can take
+  30 seconds or more to appear.
 * The camera can be in standby; `connect_with_retry` wakes it with
   `bluetoothctl connect` and an adapter power-cycle fallback.
 
@@ -71,4 +71,11 @@ On the Cardputer Zero with a HERO13 Black, the Realtek RTL8188CUS
 2.4 GHz while the built-in Wi-Fi stayed connected. Exclusive mode restored
 the previous USB connection on the RTL8188CUS. Both adapters report only
 2.4 GHz, so these hardware tests cover adapter selection and parallel Wi-Fi
-at 2.4 GHz. The 5 GHz menu and default are covered by software tests.
+at 2.4 GHz. The HERO13 Black acknowledged the 5 GHz band change over BLE and
+reported AP mode active on that band. Software tests cover the band menu,
+regional fallback and cases with no shared band.
+
+The built-in Additional mode was also tested with password-protected
+administrative commands and only the packaged `netdev` rule available to
+ZeroGoPro. The app delivered preview frames, kept the primary Wi-Fi link up,
+and removed its virtual interface on exit.

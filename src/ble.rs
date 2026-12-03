@@ -19,7 +19,8 @@ use zbus::message::Type as MessageType;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use zbus::MatchRule;
 
-use crate::config::WifiBand;
+use crate::config::{CameraWifiConfig, WifiBand};
+use crate::model::WifiAdapter;
 
 type ManagedObjects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
@@ -43,6 +44,7 @@ const CQ_QUERY_RESP: &str = "0077";
 const CMD_SHUTTER: u8 = 0x01;
 const CMD_GET_SETTINGS: u8 = 0x12;
 const CMD_GET_STATUSES: u8 = 0x13;
+const CMD_GET_SETTING_CAPABILITIES: u8 = 0x32;
 const CMD_ENABLE_WIFI: u8 = 0x17;
 const CMD_GET_HW_INFO: u8 = 0x3C;
 const CMD_LOAD_GROUP: u8 = 0x3E;
@@ -51,6 +53,9 @@ const CMD_PAIRING_COMPLETE: u8 = 0x03;
 
 const SETTING_LED: u8 = 91;
 const LED_KEEP_ALIVE: u8 = 66;
+const SETTING_WIRELESS_BAND: u8 = 178;
+const STATUS_WIRELESS_BAND: u8 = 76;
+const STATUS_5GHZ_AVAILABLE: u8 = 81;
 
 pub use crate::model::BleDevice;
 
@@ -282,12 +287,76 @@ impl BleSession {
 
     pub fn set_wireless_band(&self, band: WifiBand) -> Result<(), String> {
         self.set_setting(
-            178,
+            SETTING_WIRELESS_BAND,
             match band {
                 WifiBand::Ghz2 => 0,
                 WifiBand::Ghz5 => 1,
             },
         )
+    }
+
+    pub fn configure_wireless_band(
+        &self,
+        config: &CameraWifiConfig,
+        adapter: &WifiAdapter,
+    ) -> Result<WifiBand, String> {
+        let mut available = self
+            .query_elements(
+                CMD_GET_SETTING_CAPABILITIES,
+                &[SETTING_WIRELESS_BAND],
+                CQ_QUERY_RESP,
+            )
+            .ok()
+            .and_then(|response| wireless_band_capabilities(&response));
+        let status = self
+            .query_elements(
+                CMD_GET_STATUSES,
+                &[STATUS_WIRELESS_BAND, STATUS_5GHZ_AVAILABLE],
+                CQ_QUERY_RESP,
+            )
+            .and_then(|response| tlv_response_to_json(&response, "status"))
+            .ok();
+        let current = status
+            .as_ref()
+            .and_then(|value| match value["status"]["76"].as_u64() {
+                Some(0) => Some(WifiBand::Ghz2),
+                Some(1) => Some(WifiBand::Ghz5),
+                _ => None,
+            });
+        if status
+            .as_ref()
+            .is_some_and(|value| value["status"]["81"].as_u64() == Some(0))
+        {
+            available
+                .get_or_insert_with(|| vec![WifiBand::Ghz2])
+                .retain(|band| *band != WifiBand::Ghz5);
+        }
+        crate::worker::trace(|| {
+            format!("GoPro Wi-Fi band capabilities: {available:?}; current: {current:?}")
+        });
+        let candidates = config.common_bands(adapter, available.as_deref());
+        if candidates.is_empty() {
+            return Err("GoPro and adapter share no Wi-Fi band".into());
+        }
+        for &band in &candidates {
+            match self.set_wireless_band(band) {
+                Ok(()) => return Ok(band),
+                Err(error) => {
+                    crate::worker::trace(|| format!("GoPro Wi-Fi band {}: {error}", band.label()));
+                    // Some cameras reject a write while already on the band.
+                    if Some(band) == current {
+                        return Ok(band);
+                    }
+                }
+            }
+        }
+        if let Some(band) = current.filter(|band| !candidates.contains(band)) {
+            return Err(format!(
+                "GoPro is on {}. Adapter cannot use it",
+                band.label()
+            ));
+        }
+        Err("GoPro refused the supported Wi-Fi bands".into())
     }
 
     pub fn reboot(&self) -> Result<(), String> {
@@ -398,11 +467,17 @@ impl BleSession {
     }
 
     fn query(&self, id: u8, response_role: &str) -> Result<Vec<u8>, String> {
+        self.query_elements(id, &[], response_role)
+    }
+
+    fn query_elements(&self, id: u8, ids: &[u8], response_role: &str) -> Result<Vec<u8>, String> {
         let path = self
             .chars
             .get(CQ_QUERY)
             .ok_or("camera has no query characteristic")?;
-        self.write_packetized(path, &[id])?;
+        let mut payload = vec![id];
+        payload.extend_from_slice(ids);
+        self.write_packetized(path, &payload)?;
         let response = self
             .inbox
             .take(response_role, Duration::from_secs(4))
@@ -920,6 +995,27 @@ fn short_uuid(uuid: &str) -> Option<String> {
     Some(prefix[..4].to_string())
 }
 
+fn wireless_band_capabilities(response: &[u8]) -> Option<Vec<WifiBand>> {
+    let [CMD_GET_SETTING_CAPABILITIES, 0, entries @ ..] = response else {
+        return None;
+    };
+    let mut entries = entries;
+    let mut bands = Vec::new();
+    while let [id, len, values @ ..] = entries {
+        let (value, rest) = values.split_at_checked(*len as usize)?;
+        if *id == SETTING_WIRELESS_BAND {
+            // Capability replies can repeat the setting ID for each option.
+            bands.extend(value.iter().filter_map(|option| match option {
+                0 => Some(WifiBand::Ghz2),
+                1 => Some(WifiBand::Ghz5),
+                _ => None,
+            }));
+        }
+        entries = rest;
+    }
+    (!bands.is_empty()).then_some(bands)
+}
+
 fn tlv_response_to_json(response: &[u8], kind: &str) -> Result<serde_json::Value, String> {
     if response.len() < 2 {
         return Err("short TLV response".into());
@@ -1002,6 +1098,21 @@ fn read_lp_string(data: &[u8], offset: &mut usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_band_capabilities_decode_repeated_values_and_ignore_unavailable_queries() {
+        assert_eq!(
+            wireless_band_capabilities(&[0x32, 0, 178, 1, 0, 178, 1, 1]),
+            Some(vec![WifiBand::Ghz2, WifiBand::Ghz5])
+        );
+        assert_eq!(
+            wireless_band_capabilities(&[0x32, 0, 178, 1, 1]),
+            Some(vec![WifiBand::Ghz5])
+        );
+        assert_eq!(wireless_band_capabilities(&[0x32, 0, 178, 0]), None);
+        assert_eq!(wireless_band_capabilities(&[0x32, 1]), None);
+        assert_eq!(wireless_band_capabilities(&[0x32, 0, 178, 2, 1]), None);
+    }
 
     #[test]
     fn packetizes_small_and_large_messages() {

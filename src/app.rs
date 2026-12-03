@@ -417,7 +417,7 @@ pub fn camera_wifi_options(
         Some(CameraWifiOption::Mode),
         (adapters.len() > 1).then_some(CameraWifiOption::Adapter),
         adapter
-            .is_some_and(|adapter| adapter.supports_5ghz)
+            .is_some_and(|adapter| adapter.supports_2ghz && adapter.supports_5ghz)
             .then_some(CameraWifiOption::Band),
     ]
     .into_iter()
@@ -530,11 +530,13 @@ mod tests {
             WifiAdapter {
                 device: "wlan0".into(),
                 usb: false,
+                supports_2ghz: true,
                 supports_5ghz: false,
             },
             WifiAdapter {
                 device: "wlan1".into(),
                 usb: true,
+                supports_2ghz: true,
                 supports_5ghz: true,
             },
         ];
@@ -557,8 +559,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            config.camera_wifi.effective_band(&adapters[0]),
-            WifiBand::Ghz2
+            config.camera_wifi.common_bands(&adapters[0], None),
+            vec![WifiBand::Ghz2]
         );
         config.camera_wifi.adapter = Some(adapters[1].device.clone());
         assert_eq!(
