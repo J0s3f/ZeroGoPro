@@ -21,7 +21,9 @@ use crate::model::{
 use crate::platform::battery;
 use crate::platform::fb::Framebuffer;
 use crate::platform::input::Keyboard;
-use crate::platform::wifi::restore_detached;
+use crate::platform::wifi::{
+    restore_detached, wifi_permissions_enabled, SudoPassword, WifiPermissionAction,
+};
 use crate::preview::PreviewSession;
 use crate::ui::{render, Canvas, DialogView, DownloadView, Page, SetupRow, View, HEIGHT, WIDTH};
 use crate::worker::{Cmd, Event, WorkerHandle};
@@ -96,6 +98,7 @@ struct App {
 
     help: bool,
     dialog: Option<Dialog>,
+    wifi_permission_in_progress: bool,
     download: Option<Download>,
     toast: Option<(String, Instant)>,
     busy: Option<String>,
@@ -118,8 +121,16 @@ struct Dialog {
 }
 
 enum DialogKind {
-    WifiPassword { ssid: String, open: bool },
+    WifiPassword {
+        ssid: String,
+        open: bool,
+    },
     CameraUrl,
+    WifiPermissionOffer,
+    SudoPassword {
+        action: WifiPermissionAction,
+        password: SudoPassword,
+    },
 }
 
 struct Download {
@@ -217,6 +228,7 @@ impl App {
             preset_touched: false,
             help: false,
             dialog: None,
+            wifi_permission_in_progress: false,
             download: None,
             toast: None,
             busy: None,
@@ -475,9 +487,41 @@ impl App {
             }
             Event::WifiAdapters(adapters) => {
                 self.wifi_adapters = adapters;
-                self.setup_index = self
-                    .setup_index
-                    .min(setup_rows(&self.config, &self.wifi_adapters).len() - 1);
+                self.setup_index = self.setup_index.min(self.setup_rows().len() - 1);
+                self.dirty = true;
+            }
+            Event::WifiPermissionRequired => {
+                self.busy = None;
+                if self.config.ask_wifi_permissions && self.dialog.is_none() {
+                    self.dialog = Some(Dialog {
+                        kind: DialogKind::WifiPermissionOffer,
+                        title: "ALLOW SECOND WI-FI CONNECTION?".into(),
+                        lines: vec![
+                            "Keep the current Wi-Fi connected.".into(),
+                            "Allow a second Wi-Fi interface?".into(),
+                        ],
+                        input: String::new(),
+                        mask: false,
+                        hint: "ENTER  Yes   N / ESC  Never ask".into(),
+                    });
+                } else {
+                    self.cancel_wifi_permission_request();
+                }
+                self.dirty = true;
+            }
+            Event::WifiPermissionsChanged { action, result } => {
+                self.wifi_permission_in_progress = false;
+                self.busy = None;
+                match result {
+                    Ok(()) if action == WifiPermissionAction::Remove => {
+                        self.config.ask_wifi_permissions = false;
+                        self.save_config("Wi-Fi rights removed");
+                    }
+                    Ok(()) => self.set_toast("Wi-Fi rights enabled".into(), false),
+                    Err(error) => {
+                        self.open_sudo_password_dialog(action, Some(error));
+                    }
+                }
                 self.dirty = true;
             }
             Event::WifiNetworks(networks) => {
@@ -566,7 +610,7 @@ impl App {
             None => return,
         };
         for event in events {
-            if std::env::var_os("ZEROGOPRO_DEBUG_KEYS").is_some() {
+            if !self.secret_input_active() && std::env::var_os("ZEROGOPRO_DEBUG_KEYS").is_some() {
                 eprintln!(
                     "key {:?} pressed={} repeat={}",
                     event.key, event.pressed, event.repeat
@@ -605,7 +649,10 @@ impl App {
 
     fn handle_key(&mut self, key: crate::keymap::Key, pressed: bool, repeat: bool) {
         use crate::keymap::Key;
-        if pressed && !repeat {
+        if self.wifi_permission_in_progress {
+            return;
+        }
+        if pressed && !repeat && !self.secret_input_active() {
             crate::worker::trace(|| format!("key {key:?}"));
         }
         if pressed && key == Key::Screenshot {
@@ -619,6 +666,16 @@ impl App {
                 self.esc_pressed = None;
                 self.dirty = true;
             }
+            return;
+        }
+
+        if self.dialog.as_ref().is_some_and(|dialog| {
+            matches!(
+                dialog.kind,
+                DialogKind::WifiPermissionOffer | DialogKind::SudoPassword { .. }
+            )
+        }) {
+            self.handle_dialog_key(key, repeat);
             return;
         }
 
@@ -967,6 +1024,39 @@ impl App {
         let Some(dialog) = &mut self.dialog else {
             return;
         };
+        if matches!(dialog.kind, DialogKind::WifiPermissionOffer) {
+            match key {
+                Key::Enter | Key::Char('y' | 'Y') if !repeat => {
+                    self.open_sudo_password_dialog(WifiPermissionAction::Enable, None);
+                }
+                Key::Esc | Key::Char('n' | 'N') if !repeat => {
+                    self.dialog = None;
+                    self.config.ask_wifi_permissions = false;
+                    self.save_config_no_toast();
+                    self.cancel_wifi_permission_request();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let DialogKind::SudoPassword { password, .. } = &mut dialog.kind {
+            match key {
+                Key::Esc => {
+                    self.dialog = None;
+                    self.cancel_wifi_permission_request();
+                }
+                Key::Enter if !repeat => {
+                    let dialog = self.dialog.take().unwrap();
+                    self.submit_dialog(dialog);
+                }
+                Key::Backspace => password.pop(),
+                Key::Char(ch) if !ch.is_control() => password.push(ch),
+                Key::Space => password.push(' '),
+                _ => {}
+            }
+            self.dirty = true;
+            return;
+        }
         match key {
             Key::Esc => {
                 self.dialog = None;
@@ -1007,6 +1097,15 @@ impl App {
             hint,
         } = dialog;
         match kind {
+            DialogKind::WifiPermissionOffer => {}
+            DialogKind::SudoPassword { action, password } => {
+                if let Some(worker) = &self.worker {
+                    self.wifi_permission_in_progress = true;
+                    self.busy = Some("Checking sudo password".into());
+                    worker.send(Cmd::ChangeWifiPermissions { action, password });
+                }
+                self.dirty = true;
+            }
             DialogKind::WifiPassword { ssid, open } => {
                 if input.trim().is_empty() && !open {
                     self.set_toast("Password cannot be empty".into(), true);
@@ -1059,6 +1158,50 @@ impl App {
                 self.dirty = true;
             }
         }
+    }
+
+    fn secret_input_active(&self) -> bool {
+        self.wifi_permission_in_progress || self.dialog.as_ref().is_some_and(|dialog| dialog.mask)
+    }
+
+    fn setup_rows(&self) -> Vec<SetupRow> {
+        setup_rows(
+            &self.config,
+            &self.wifi_adapters,
+            wifi_permissions_enabled(),
+        )
+    }
+
+    fn cancel_wifi_permission_request(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.send(Cmd::CancelWifiPermissionRequest);
+        }
+        self.pending_preview = false;
+        self.busy = None;
+    }
+
+    fn open_sudo_password_dialog(&mut self, action: WifiPermissionAction, error: Option<String>) {
+        let operation = match action {
+            WifiPermissionAction::Enable => "Allow the camera Wi-Fi interface.",
+            WifiPermissionAction::Remove => "Remove camera Wi-Fi permission.",
+        };
+        let mut lines = vec![operation.into(), "Enter your sudo password.".into()];
+        if let Some(error) = error {
+            lines.push(error);
+        }
+        self.esc_pressed = None;
+        self.dialog = Some(Dialog {
+            kind: DialogKind::SudoPassword {
+                action,
+                password: SudoPassword::default(),
+            },
+            title: "SUDO PASSWORD".into(),
+            lines,
+            input: String::new(),
+            mask: true,
+            hint: "ENTER  Confirm   ESC  Cancel".into(),
+        });
+        self.dirty = true;
     }
 
     fn set_page(&mut self, page: Page) {
@@ -1143,7 +1286,7 @@ impl App {
                 self.dirty = true;
             }
             Page::Setup if self.ui_mode == UiMode::Advanced => {
-                let rows = setup_rows(&self.config, &self.wifi_adapters).len();
+                let rows = self.setup_rows().len();
                 let index = self.setup_index as i32 + delta;
                 self.setup_index = index.clamp(0, rows as i32 - 1) as usize;
                 self.dirty = true;
@@ -1584,6 +1727,19 @@ impl App {
             CameraWifiOption::Band => {
                 self.config.camera_wifi.band = self.config.camera_wifi.band.toggle()
             }
+            CameraWifiOption::Permissions => {
+                if self.demo {
+                    self.set_toast("Wi-Fi setup is unavailable in demo mode".into(), false);
+                    return;
+                }
+                let action = if wifi_permissions_enabled() {
+                    WifiPermissionAction::Remove
+                } else {
+                    WifiPermissionAction::Enable
+                };
+                self.open_sudo_password_dialog(action, None);
+                return;
+            }
         }
         self.save_config("Camera Wi-Fi settings saved");
     }
@@ -1676,7 +1832,7 @@ impl App {
         self.preset_index = self.preset_index.min(visible.saturating_sub(1));
         self.media_index = self.media_index.min(self.media.len().saturating_sub(1));
         self.wifi_index = self.wifi_index.min(self.networks.len().saturating_sub(1));
-        let setup_len = setup_rows(&self.config, &self.wifi_adapters).len();
+        let setup_len = self.setup_rows().len();
         self.setup_index = self.setup_index.min(setup_len.saturating_sub(1));
     }
 
@@ -1728,7 +1884,7 @@ impl App {
             .unwrap_or_else(|| "GOPRO".into());
         let firmware = self.info.firmware.clone().unwrap_or_default();
         let active_preset_id = state.and_then(|camera| camera.preset_id);
-        let setup = setup_rows(&self.config, &self.wifi_adapters);
+        let setup = self.setup_rows();
         let setup_slice: &[SetupRow] = &setup;
 
         let toast_text = self.toast.as_ref().map(|(message, _)| message.as_str());
@@ -1742,7 +1898,12 @@ impl App {
         let dialog_view = self.dialog.as_ref().map(|dialog| DialogView {
             title: dialog.title.clone(),
             lines: dialog.lines.clone(),
-            input: Some(dialog.input.clone()),
+            input: match &dialog.kind {
+                DialogKind::WifiPermissionOffer => None,
+                DialogKind::SudoPassword { password, .. } => Some(password.masked()),
+                _ if dialog.mask => Some("*".repeat(dialog.input.chars().count())),
+                _ => Some(dialog.input.clone()),
+            },
             mask: dialog.mask,
             hint: dialog.hint.clone(),
         });

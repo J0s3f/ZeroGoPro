@@ -31,6 +31,11 @@ if [ -L "$rule" ] || { [ -e "$rule" ] && { [ ! -f "$rule" ] || ! cmp -s -- "$rul
 fi
 
 if [ "${1-}" = --remove ]; then
+    # An active camera link must be released while this authenticated helper
+    # can still remove its virtual interface.
+    if [ -f "$rule" ] && [ -d /sys/class/net/zerogopro-wifi/phy80211 ]; then
+        /usr/sbin/iw dev zerogopro-wifi del
+    fi
     rm -f -- "$rule"
     printf '%s\n' 'ZeroGoPro virtual Wi-Fi permission removed.'
 else

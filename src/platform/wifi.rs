@@ -5,9 +5,11 @@
 //! GoPro access points use the selected radio. Ordinary network selection
 //! continues to use the primary interface.
 
+use std::fmt;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::linux::net::SocketAddrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{SocketAddr, UnixListener};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -16,6 +18,135 @@ use std::time::{Duration, Instant};
 
 use crate::config::{CameraWifiConfig, WifiBand};
 use crate::model::{WifiAdapter, WifiNetwork, WifiStatus};
+
+#[derive(Debug)]
+pub enum CameraWifiError {
+    PermissionRequired,
+    Other(String),
+}
+
+impl From<String> for CameraWifiError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<&str> for CameraWifiError {
+    fn from(error: &str) -> Self {
+        Self::Other(error.into())
+    }
+}
+
+impl fmt::Display for CameraWifiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PermissionRequired => f.write_str("Enable Wi-Fi rights in Setup"),
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WifiPermissionAction {
+    Enable,
+    Remove,
+}
+
+const WIFI_SETUP_COMMAND: &str = "/usr/bin/zerogopro-wifi-setup";
+const WIFI_PERMISSION_FILE: &str = "/etc/sudoers.d/zerogopro";
+
+pub fn wifi_permissions_enabled() -> bool {
+    fs::symlink_metadata(WIFI_PERMISSION_FILE).is_ok_and(|metadata| {
+        metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o777 == 0o440
+    })
+}
+
+/// Keeps administrative credentials out of formatting, configuration, and the
+/// renderer. The buffer has a fixed limit so it does not reallocate on input.
+pub struct SudoPassword(Vec<u8>);
+
+impl Default for SudoPassword {
+    fn default() -> Self {
+        Self(Vec::with_capacity(Self::LIMIT))
+    }
+}
+
+impl SudoPassword {
+    const LIMIT: usize = 256;
+
+    pub fn push(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        let mut encoded = [0; 4];
+        let bytes = ch.encode_utf8(&mut encoded).as_bytes();
+        if self.0.len() + bytes.len() <= Self::LIMIT {
+            self.0.extend_from_slice(bytes);
+        }
+    }
+
+    pub fn pop(&mut self) {
+        if let Some(start) = self.0.iter().rposition(|byte| byte & 0xc0 != 0x80) {
+            clear_bytes(&mut self.0[start..]);
+            self.0.truncate(start);
+        }
+    }
+
+    pub fn masked(&self) -> String {
+        "*".repeat(self.0.iter().filter(|byte| *byte & 0xc0 != 0x80).count())
+    }
+}
+
+impl fmt::Debug for SudoPassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SudoPassword(..)")
+    }
+}
+
+impl Drop for SudoPassword {
+    fn drop(&mut self) {
+        clear_bytes(&mut self.0);
+    }
+}
+
+fn clear_bytes(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: each byte is valid and uniquely borrowed. Volatile writes
+        // keep the compiler from removing the clearing operation on drop.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+}
+
+pub fn change_wifi_permissions(
+    action: WifiPermissionAction,
+    password: SudoPassword,
+    stopping: &AtomicBool,
+) -> Result<(), String> {
+    if !Path::new(WIFI_SETUP_COMMAND).is_file() {
+        return Err("Install the ZeroGoPro package".into());
+    }
+    let mut command = Command::new("/usr/bin/sudo");
+    command.args(["-S", "-k", "-p", "", "--", WIFI_SETUP_COMMAND]);
+    if action == WifiPermissionAction::Remove {
+        command.arg("--remove");
+    }
+    run_command_with_password(
+        &mut command,
+        Duration::from_secs(15),
+        Some(stopping),
+        Some(password),
+    )
+    .map(|_| ())
+    .map_err(|error| {
+        if error.contains("incorrect password") || error.contains("Sorry, try again") {
+            "Incorrect sudo password".into()
+        } else if error.contains("Existing rule") {
+            "Custom Wi-Fi rule. Use Terminal.".into()
+        } else {
+            "Wi-Fi permission change failed".into()
+        }
+    })
+}
 
 pub struct WifiManager {
     adapters: Vec<WifiAdapter>,
@@ -172,7 +303,7 @@ impl WifiManager {
         ssid: &str,
         password: Option<&str>,
         stopping: &AtomicBool,
-    ) -> Result<(), String> {
+    ) -> Result<(), CameraWifiError> {
         if ssid.trim().is_empty() || password == Some("") {
             return Err("camera Wi-Fi credentials are missing".into());
         }
@@ -185,6 +316,12 @@ impl WifiManager {
 
     pub fn has_camera_ap(&self) -> bool {
         self.camera.is_some()
+    }
+
+    pub fn has_virtual_camera_ap(&self) -> bool {
+        self.camera
+            .as_ref()
+            .is_some_and(|camera| camera.virtual_device)
     }
 
     pub fn disconnect_camera_ap(&mut self) {
@@ -308,7 +445,11 @@ struct CameraWifi {
 }
 
 impl CameraWifi {
-    fn create(parent: &str, exclusive: bool, stopping: &AtomicBool) -> Result<Self, String> {
+    fn create(
+        parent: &str,
+        exclusive: bool,
+        stopping: &AtomicBool,
+    ) -> Result<Self, CameraWifiError> {
         let addr = SocketAddr::from_abstract_name(b"zerogopro.camera-wifi")
             .map_err(|error| error.to_string())?;
         let lock = UnixListener::bind_addr(&addr)
@@ -318,7 +459,7 @@ impl CameraWifi {
         let camera = Path::new("/sys/class/net").join(CAMERA_DEVICE);
         if camera.exists() {
             if !camera.join("phy80211").exists() {
-                return Err(format!("Interface {CAMERA_DEVICE} is already in use"));
+                return Err(format!("Interface {CAMERA_DEVICE} is already in use").into());
             }
             // Reclaim the dedicated interface if an earlier app was killed.
             run_iw(&["dev", CAMERA_DEVICE, "del"])?;
@@ -344,7 +485,12 @@ impl CameraWifi {
             "type",
             "managed",
         ])
-        .map_err(|error| format!("{error}. Try EXCLUSIVE or another adapter"))?;
+        .map_err(|error| match error {
+            CameraWifiError::PermissionRequired => error,
+            CameraWifiError::Other(message) => {
+                format!("{message}. Try EXCLUSIVE or another adapter").into()
+            }
+        })?;
         let camera = Self {
             device: CAMERA_DEVICE.into(),
             virtual_device,
@@ -374,7 +520,7 @@ impl CameraWifi {
                 Duration::from_secs(3),
             ) {
                 Ok(_) => return Ok(camera),
-                Err(error) if Instant::now() >= deadline => return Err(error),
+                Err(error) if Instant::now() >= deadline => return Err(error.into()),
                 Err(_) => std::thread::sleep(Duration::from_millis(200)),
             }
         }
@@ -698,17 +844,17 @@ fn run_nmcli(args: &[&str], timeout: Duration) -> Result<String, String> {
     run_command(Command::new("nmcli").args(args), timeout, None)
 }
 
-fn run_iw(args: &[&str]) -> Result<(), String> {
+fn run_iw(args: &[&str]) -> Result<(), CameraWifiError> {
     // Keep the command path and arguments within the Wi-Fi setup rule.
     let mut command = Command::new("/usr/bin/sudo");
-    command.args(["-n", "/usr/sbin/iw"]).args(args);
+    command.args(["-k", "-n", "/usr/sbin/iw"]).args(args);
     run_command(&mut command, Duration::from_secs(5), None)
         .map(|_| ())
         .map_err(|error| {
             if error.contains("a password is required") {
-                "Run sudo zerogopro-wifi-setup in Terminal".into()
+                CameraWifiError::PermissionRequired
             } else {
-                format!("Cannot configure secondary Wi-Fi with iw: {error}")
+                format!("Cannot configure secondary Wi-Fi with iw: {error}").into()
             }
         })
 }
@@ -718,17 +864,39 @@ fn run_command(
     timeout: Duration,
     stopping: Option<&AtomicBool>,
 ) -> Result<String, String> {
+    run_command_with_password(command, timeout, stopping, None)
+}
+
+fn run_command_with_password(
+    command: &mut Command,
+    timeout: Duration,
+    stopping: Option<&AtomicBool>,
+    password: Option<SudoPassword>,
+) -> Result<String, String> {
     if is_stopping(stopping) {
         return Err("Wi-Fi connection cancelled".into());
     }
     let program = command.get_program().to_string_lossy().into_owned();
     let mut child = command
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
+        .stdin(if password.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("run {program}: {e}"))?;
+    if let Some(password) = password {
+        if let Some(mut stdin) = child.stdin.take() {
+            // A rejected invocation can close its pipe early. Read sudo's
+            // exit status and diagnostic in that case as well.
+            let _ = stdin
+                .write_all(&password.0)
+                .and_then(|_| stdin.write_all(b"\n"));
+        }
+    }
     let mut stdout = child.stdout.take().ok_or("command stdout unavailable")?;
     let mut stderr = child.stderr.take().ok_or("command stderr unavailable")?;
     let deadline = Instant::now() + timeout;
@@ -773,6 +941,28 @@ fn run_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sudo_password_is_masked_and_only_supplied_on_stdin() {
+        let mut password = SudoPassword::default();
+        for ch in " test ż!".chars() {
+            password.push(ch);
+        }
+        password.pop();
+        password.push('\n');
+        assert_eq!(password.masked(), "*******");
+        assert_eq!(format!("{password:?}"), "SudoPassword(..)");
+
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"IFS= read -r line && [ "$line" = ' test ż' ] && [ "$#" -eq 0 ] && ! IFS= read -r extra"#,
+        ]);
+        assert_eq!(
+            run_command_with_password(&mut command, Duration::from_secs(2), None, Some(password)),
+            Ok(String::new())
+        );
+    }
 
     #[test]
     fn lists_physical_adapters_with_the_built_in_radio_first() {

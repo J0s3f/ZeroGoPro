@@ -170,6 +170,11 @@ on it with `iw`. An administrator can run the packaged
 the add and delete commands for `zerogopro-wifi`. The Store package installs
 the command as a regular executable and applies the rule only when an
 administrator runs it. APPLaunch runs the app as the regular user.
+When creating the interface needs sudo authentication, the worker can
+resume the camera connection after the user opts in and authenticates.
+The password dialog sends the password over standard input to sudo for
+the installed setup command. The UI stores the decision to stop prompting
+in the app configuration.
 Exclusive mode uses the selected adapter directly and restores its previous
 connection when the camera link closes. A temporary NetworkManager profile
 limits camera traffic to the host route for `10.5.5.9`. NetworkManager's

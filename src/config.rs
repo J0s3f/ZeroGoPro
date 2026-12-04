@@ -155,6 +155,7 @@ pub struct Config {
     pub ble_address: Option<String>,
     pub ble_name: Option<String>,
     pub auto_wifi: bool,
+    pub ask_wifi_permissions: bool,
     pub camera_wifi: CameraWifiConfig,
     pub preview_source: PreviewSource,
     pub poll_ms: u64,
@@ -173,6 +174,7 @@ impl Default for Config {
             ble_address: None,
             ble_name: None,
             auto_wifi: true,
+            ask_wifi_permissions: true,
             camera_wifi: CameraWifiConfig::default(),
             preview_source: PreviewSource::Webcam,
             poll_ms: DEFAULT_POLL_MS,
@@ -234,6 +236,9 @@ impl Config {
                 "ble_address" => config.ble_address = non_empty(value),
                 "ble_name" => config.ble_name = non_empty(value),
                 "auto_wifi" => config.auto_wifi = parse_bool(value).unwrap_or(true),
+                "ask_wifi_permissions" => {
+                    config.ask_wifi_permissions = parse_bool(value).unwrap_or(true)
+                }
                 "camera_wifi_adapter" => config.camera_wifi.adapter = non_empty(value),
                 "camera_wifi_exclusive" => {
                     config.camera_wifi.exclusive = parse_bool(value).unwrap_or(false)
@@ -306,6 +311,10 @@ impl Config {
             out.push_str(&format!("ble_name={}\n", quote_if_needed(name)));
         }
         out.push_str(&format!("auto_wifi={}\n", self.auto_wifi));
+        out.push_str(&format!(
+            "ask_wifi_permissions={}\n",
+            self.ask_wifi_permissions
+        ));
         if let Some(adapter) = &self.camera_wifi.adapter {
             out.push_str(&format!(
                 "camera_wifi_adapter={}\n",
@@ -419,6 +428,13 @@ fn home_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declined_wifi_permission_request_stays_disabled_after_reload() {
+        assert!(Config::parse("auto_wifi=true\n").ask_wifi_permissions);
+        let config = Config::parse("ask_wifi_permissions=false\n");
+        assert!(!Config::parse(&config.to_ini()).ask_wifi_permissions);
+    }
 
     #[test]
     fn camera_wifi_bands_fall_back_only_to_a_shared_band() {

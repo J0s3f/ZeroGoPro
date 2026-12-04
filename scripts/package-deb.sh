@@ -5,7 +5,7 @@
 set -eu
 umask 022
 cd "$(dirname "$0")/.."
-VERSION="${VERSION:-0.1.5}"
+VERSION="${VERSION:-0.2.0}"
 ARCH="arm64"
 BIN="${BIN:-target/aarch64-unknown-linux-gnu/release/zerogopro}"
 ROOT="dist/zerogopro_${VERSION}_${ARCH}"

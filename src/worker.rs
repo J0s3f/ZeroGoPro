@@ -22,7 +22,10 @@ use crate::model::{
 };
 use crate::platform::lan;
 use crate::platform::usb;
-use crate::platform::wifi::{is_gopro_ssid, WifiManager};
+use crate::platform::wifi::{
+    change_wifi_permissions, is_gopro_ssid, wifi_permissions_enabled, CameraWifiError,
+    SudoPassword, WifiManager, WifiPermissionAction,
+};
 
 const DEFAULT_CAMERA_URL: &str = "http://10.5.5.9:8080";
 
@@ -67,6 +70,11 @@ pub enum Cmd {
         remember: bool,
     },
     WifiRestore(String),
+    ChangeWifiPermissions {
+        action: WifiPermissionAction,
+        password: SudoPassword,
+    },
+    CancelWifiPermissionRequest,
     Shutdown,
 }
 
@@ -94,6 +102,11 @@ pub enum Event {
     WifiStatus(WifiStatus),
     WifiAdapters(Vec<WifiAdapter>),
     WifiNetworks(Vec<WifiNetwork>),
+    WifiPermissionRequired,
+    WifiPermissionsChanged {
+        action: WifiPermissionAction,
+        result: Result<(), String>,
+    },
     WifiConnected {
         ssid: String,
         password: Option<String>,
@@ -130,6 +143,7 @@ struct Worker {
     cancel: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     camera_wifi_started: Arc<AtomicBool>,
+    wifi_permission_retry: Option<Cmd>,
     http: GoProClient,
     configured_url: String,
     camera_wifi_config: CameraWifiConfig,
@@ -185,6 +199,7 @@ impl WorkerHandle {
                     cancel: cancel2,
                     stopping: stopping2,
                     camera_wifi_started: camera_wifi_started2,
+                    wifi_permission_retry: None,
                     http: make_client_from(&initial.camera_url),
                     configured_url: initial.camera_url,
                     camera_wifi_config: initial.camera_wifi,
@@ -224,6 +239,9 @@ impl WorkerHandle {
         trace(|| match &cmd {
             // Never log credentials.
             Cmd::WifiConnect { ssid, .. } => format!("cmd WifiConnect ssid={ssid}"),
+            Cmd::ChangeWifiPermissions { action, .. } => {
+                format!("cmd ChangeWifiPermissions {action:?}")
+            }
             other => format!("cmd {other:?}"),
         });
         let _ = self.tx.send(cmd);
@@ -564,7 +582,10 @@ impl Worker {
                 let _ = self.tx.send(Event::BleDisconnected);
             }
             Cmd::BleUpgradeWifi => {
-                if self.ble.is_some() && !self.http_connected {
+                if self.ble.is_some()
+                    && !self.http_connected
+                    && self.wifi_permission_retry.is_none()
+                {
                     self.upgrade_to_wifi();
                 }
             }
@@ -604,6 +625,7 @@ impl Worker {
                     self.wifi
                         .camera_adapter(&config)
                         .cloned()
+                        .map_err(CameraWifiError::from)
                         .and_then(|adapter| {
                             let band = config
                                 .common_bands(&adapter, None)
@@ -619,7 +641,9 @@ impl Worker {
                             )
                         })
                 } else {
-                    self.wifi.connect(ssid, Some(password), open)
+                    self.wifi
+                        .connect(ssid, Some(password), open)
+                        .map_err(CameraWifiError::from)
                 };
                 match result {
                     Ok(()) => {
@@ -634,6 +658,14 @@ impl Worker {
                             previous,
                         });
                         self.use_wifi_camera(camera);
+                    }
+                    Err(CameraWifiError::PermissionRequired) => {
+                        self.request_wifi_permissions(Cmd::WifiConnect {
+                            ssid: ssid.clone(),
+                            password: password.clone(),
+                            open,
+                            remember,
+                        });
                     }
                     Err(error) => {
                         let _ = self.tx.send(Event::Error(format!("Wi-Fi: {error}")));
@@ -652,6 +684,10 @@ impl Worker {
                         .send(Event::Error(format!("Wi-Fi restore: {error}")));
                 }
             },
+            Cmd::ChangeWifiPermissions { action, password } => {
+                self.update_wifi_permissions(action, password);
+            }
+            Cmd::CancelWifiPermissionRequest => self.wifi_permission_retry = None,
         }
     }
 
@@ -955,10 +991,54 @@ impl Worker {
                     let _ = self.tx.send(Event::Toast("Wi-Fi camera link ready".into()));
                 }
             }
+            Err(CameraWifiError::PermissionRequired) => {
+                self.request_wifi_permissions(Cmd::BleUpgradeWifi);
+            }
             Err(error) => {
                 let _ = self
                     .tx
                     .send(Event::Error(format!("Camera Wi-Fi failed: {error}")));
+            }
+        }
+    }
+
+    fn request_wifi_permissions(&mut self, retry: Cmd) {
+        if self.cfg().ask_wifi_permissions && !wifi_permissions_enabled() {
+            if self.wifi_permission_retry.is_none() {
+                self.wifi_permission_retry = Some(retry);
+                let _ = self.tx.send(Event::WifiPermissionRequired);
+            }
+        } else {
+            let _ = self
+                .tx
+                .send(Event::Error("Enable Wi-Fi rights in Setup".into()));
+        }
+    }
+
+    fn update_wifi_permissions(&mut self, action: WifiPermissionAction, password: SudoPassword) {
+        self.camera_wifi_started.store(true, Ordering::SeqCst);
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let result = change_wifi_permissions(action, password, &self.stopping);
+        if result.is_ok()
+            && action == WifiPermissionAction::Remove
+            && self.wifi.has_virtual_camera_ap()
+        {
+            self.wifi.disconnect_camera_ap();
+            if self.http_kind == Some(HttpKind::Wifi) {
+                self.http_connected = false;
+                self.http_kind = None;
+                self.emit_link();
+            }
+        }
+        let resume = result.is_ok() && action == WifiPermissionAction::Enable;
+        let _ = self
+            .tx
+            .send(Event::WifiPermissionsChanged { action, result });
+        if resume && !self.stopping.load(Ordering::Relaxed) {
+            if let Some(retry) = self.wifi_permission_retry.take() {
+                self.handle(retry);
             }
         }
     }
@@ -980,7 +1060,7 @@ impl Worker {
         band: WifiBand,
         ssid: &str,
         password: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<(), CameraWifiError> {
         // Pair this with stop(): if shutdown does not wait for this worker,
         // this check prevents the worker from creating the interface afterward.
         self.camera_wifi_started.store(true, Ordering::SeqCst);

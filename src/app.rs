@@ -349,7 +349,7 @@ fn render_demo(options: &Options, path: &Path) -> Result<(), AppError> {
         ip: Some("10.5.5.2".into()),
         error: None,
     };
-    let rows = setup_rows(&config, &[]);
+    let rows = setup_rows(&config, &[], false);
     let mut view = demo_view(
         options.ui_mode.unwrap_or(config.ui_mode),
         options.page.unwrap_or(Page::Live),
@@ -406,6 +406,7 @@ pub enum CameraWifiOption {
     Mode,
     Adapter,
     Band,
+    Permissions,
 }
 
 pub fn camera_wifi_options(
@@ -419,12 +420,17 @@ pub fn camera_wifi_options(
         adapter
             .is_some_and(|adapter| adapter.supports_2ghz && adapter.supports_5ghz)
             .then_some(CameraWifiOption::Band),
+        Some(CameraWifiOption::Permissions),
     ]
     .into_iter()
     .flatten()
 }
 
-pub fn setup_rows(config: &Config, adapters: &[WifiAdapter]) -> Vec<SetupRow> {
+pub fn setup_rows(
+    config: &Config,
+    adapters: &[WifiAdapter],
+    permissions_enabled: bool,
+) -> Vec<SetupRow> {
     let mode = match config.ui_mode {
         UiMode::Basic => "BASIC",
         UiMode::Advanced => "ADVANCED",
@@ -513,6 +519,10 @@ pub fn setup_rows(config: &Config, adapters: &[WifiAdapter]) -> Vec<SetupRow> {
                 label: "WI-FI BAND",
                 value: config.camera_wifi.band.label().into(),
             },
+            CameraWifiOption::Permissions => SetupRow {
+                label: "WI-FI RIGHTS",
+                value: if permissions_enabled { "ON" } else { "OFF" }.into(),
+            },
         }
     }));
     rows
@@ -541,7 +551,7 @@ mod tests {
             },
         ];
         let choices = |config: &Config, adapters: &[WifiAdapter]| {
-            setup_rows(config, adapters)
+            setup_rows(config, adapters, false)
                 .into_iter()
                 .skip(BASE_SETUP_ROWS)
                 .map(|row| (row.label, row.value))
@@ -549,13 +559,17 @@ mod tests {
         };
         assert_eq!(
             choices(&config, &adapters[..1]),
-            vec![("WI-FI MODE", "ADDITIONAL".into())]
+            vec![
+                ("WI-FI MODE", "ADDITIONAL".into()),
+                ("WI-FI RIGHTS", "OFF".into())
+            ]
         );
         assert_eq!(
             choices(&config, &adapters),
             vec![
                 ("WI-FI MODE", "ADDITIONAL".into()),
                 ("WI-FI ADAPTER", "BUILT-IN (wlan0)".into()),
+                ("WI-FI RIGHTS", "OFF".into()),
             ]
         );
         assert_eq!(
@@ -577,7 +591,10 @@ mod tests {
         );
         assert_eq!(
             choices(&loaded, &adapters[..1]),
-            vec![("WI-FI MODE", "EXCLUSIVE".into())]
+            vec![
+                ("WI-FI MODE", "EXCLUSIVE".into()),
+                ("WI-FI RIGHTS", "OFF".into())
+            ]
         );
     }
 }

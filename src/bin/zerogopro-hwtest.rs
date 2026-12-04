@@ -213,14 +213,16 @@ mod linux {
         let band = session.configure_wireless_band(&config, &adapter)?;
         pass("wifi band", band.label());
         session.enable_wifi()?;
-        manager.connect_camera_ap(
-            &adapter,
-            &config,
-            band,
-            ssid,
-            Some(password),
-            &AtomicBool::new(false),
-        )?;
+        manager
+            .connect_camera_ap(
+                &adapter,
+                &config,
+                band,
+                ssid,
+                Some(password),
+                &AtomicBool::new(false),
+            )
+            .map_err(|error| error.to_string())?;
         pass("wifi connect", ssid);
         Ok("http://10.5.5.9:8080".into())
     }
